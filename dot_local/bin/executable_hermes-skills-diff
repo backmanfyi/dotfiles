@@ -1,0 +1,300 @@
+#!/bin/bash
+# hermes-skills-diff: detect changes in ~/.hermes/skills against a reviewed baseline.
+#
+# Why: Hermes syncs changed and new files from the VM back into ~/.hermes/skills.
+# The Mac-side agent then loads those skills. This tool makes such changes visible.
+#
+# How: a git repository whose git dir sits outside the synced tree
+# (~/.local/share/hermes-skills-baseline.git), with the skills tree as work tree.
+# Every git call runs without global or system config, without hooks, fsmonitor,
+# attributes or external diff drivers. An in-tree .gitignore or .gitattributes has
+# no effect. Any entry named .git inside the tree is reported, never used.
+#
+# Environment overrides (for tests):
+#   HERMES_SKILLS_DIR               skills tree (default: $HERMES_HOME/skills or ~/.hermes/skills)
+#   HERMES_SKILLS_BASELINE_GIT_DIR  baseline git dir (default: ~/.local/share/hermes-skills-baseline.git)
+#   HERMES_SKILLS_DIFF_DRY_NOTIFY=1 notify prints its text to stderr instead of calling osascript
+#
+# Exit codes: status: 0 clean, 1 drift, 2 error. Other subcommands: 0 ok, 1 refused, 2 error.
+set -Eeuo pipefail
+export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export LC_ALL=C
+umask 077
+
+# Drop inherited git environment, so only the settings below apply.
+for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do
+	unset "$v"
+done
+
+prog=hermes-skills-diff
+home=$(cd ~ && pwd -P)
+SK="${HERMES_SKILLS_DIR:-${HERMES_HOME:-$home/.hermes}/skills}"
+GD="${HERMES_SKILLS_BASELINE_GIT_DIR:-$home/.local/share/hermes-skills-baseline.git}"
+EXCLUDE="$GD/info/exclude"
+# Empty tree: attributes come from here, never from the work tree.
+EMPTY_TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+MAX_UNTRACKED_DIFF=1048576
+
+trap 'echo "$prog: unexpected error (line $LINENO)" >&2; exit 2' ERR
+
+die() {
+	echo "$prog: $*" >&2
+	exit 2
+}
+
+g() {
+	GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+		git --git-dir="$GD" --work-tree="$SK" --attr-source="$EMPTY_TREE" \
+		-c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.untrackedCache=false \
+		-c core.autocrlf=false -c core.attributesFile=/dev/null -c commit.gpgsign=false \
+		-c user.name=hermes-skills-diff -c user.email=hermes-skills-diff@localhost \
+		--no-pager "$@"
+}
+
+usage() {
+	cat <<'EOF'
+Usage: hermes-skills-diff [command]
+
+Compare ~/.hermes/skills with a reviewed baseline.
+
+Commands:
+  status               list changes since the baseline (default)
+                       M modified, D deleted, A new, T type change, X .git entry
+  diff [path...]       show the content changes (control characters become ?)
+  accept -m <reason>   make the current tree the new baseline
+  log                  show the last 20 baselines
+  restore <path>...    restore tracked files from the baseline (never deletes)
+  init                 create the first baseline
+  notify               for the Hermes on_session_start hook: notify on drift
+  -h, --help           show this help
+
+Paths are relative to the skills directory, as status prints them.
+Never run plain git inside ~/.hermes/skills.
+
+Environment (for tests): HERMES_SKILLS_DIR, HERMES_SKILLS_BASELINE_GIT_DIR,
+HERMES_SKILLS_DIFF_DRY_NOTIFY=1.
+EOF
+}
+
+need_baseline() {
+	[ -d "$GD" ] || die "no baseline at $GD: run hermes-skills-diff init"
+	[ -d "$SK" ] || die "no skills directory at $SK"
+}
+
+write_excludes() {
+	mkdir -p "$GD/info"
+	cat >"$EXCLUDE" <<'EOF'
+# hermes-skills-diff: runtime state and macOS metadata, not skill content.
+._*
+.DS_Store
+/.usage.json
+/.usage.json.lock
+/.curator_ledger.jsonl
+/.curator_state
+/.locks/
+/.hub/audit.log
+/.hub/index-cache/
+EOF
+}
+
+# Print one line per .git entry: "X <path> (...)". Control characters become ?.
+git_entries() {
+	local p rel
+	find "$SK" -name .git -print0 | while IFS= read -r -d '' p; do
+		rel=${p#"$SK"/}
+		printf 'X %s (git metadata inside the skills tree; never run plain git there)\n' \
+			"$(printf '%s' "$rel" | tr '\000-\037\177' '?')"
+	done
+}
+
+# Print one line per change since the baseline. Git C-quotes odd file names.
+collect() {
+	(
+		cd "$SK"
+		g update-index -q --refresh >/dev/null 2>&1 || true
+		# Raw lines: ":<old mode> <new mode> <old sha> <new sha> <status>TAB<path>".
+		g diff --raw --no-renames --no-abbrev HEAD | while IFS=$'\t' read -r meta path; do
+			read -r old new _ _ st <<<"$meta"
+			old=${old#:}
+			st=${st:0:1}
+			if [ "$st" = M ] && [ "$old" != "$new" ]; then
+				printf 'M %s (mode %s -> %s)\n' "$path" "$old" "$new"
+			else
+				printf '%s %s\n' "$st" "$path"
+			fi
+		done
+		g ls-files --others --exclude-from="$EXCLUDE" | sed 's/^/A /'
+	)
+	git_entries
+}
+
+# Stage every tracked change and every untracked file, as init and accept need.
+stage_all() {
+	(
+		cd "$SK"
+		g add -u
+		g ls-files -z --others --exclude-from="$EXCLUDE" | g update-index --add -z --stdin
+	)
+}
+
+refuse_git_entries() {
+	local x
+	x=$(git_entries)
+	if [ -n "$x" ]; then
+		printf '%s\n' "$x"
+		echo "$prog: refusing: remove the .git entries above first" >&2
+		exit 1
+	fi
+}
+
+baseline_label() {
+	g log -1 --format='%h %ci'
+}
+
+cmd_init() {
+	[ $# -eq 0 ] || die "init takes no arguments"
+	[ ! -e "$GD" ] || die "baseline already exists at $GD"
+	[ -d "$SK" ] || die "no skills directory at $SK"
+	refuse_git_entries
+	mkdir -p "$(dirname "$GD")"
+	git init -q --bare "$GD"
+	chmod 700 "$GD"
+	write_excludes
+	stage_all
+	g commit -q -m "Baseline of ~/.hermes/skills (init)"
+	echo "$prog: baseline created: $(g ls-files | wc -l | tr -d ' ') files, commit $(g rev-parse --short HEAD)"
+}
+
+cmd_status() {
+	[ $# -eq 0 ] || die "status takes no arguments"
+	need_baseline
+	local out n
+	out=$(collect)
+	if [ -z "$out" ]; then
+		echo "$prog: clean (baseline $(baseline_label))"
+		exit 0
+	fi
+	printf '%s\n' "$out"
+	n=$(printf '%s\n' "$out" | wc -l | tr -d ' ')
+	echo "$prog: $n change(s) since baseline $(baseline_label)"
+	exit 1
+}
+
+show_diff() {
+	local f size rc
+	cd "$SK"
+	g diff --no-ext-diff --no-textconv --no-color HEAD -- "$@"
+	g ls-files -z --others --exclude-from="$EXCLUDE" -- "$@" | while IFS= read -r -d '' f; do
+		if [ -f "$f" ] && [ ! -L "$f" ]; then
+			size=$(wc -c <"$f" | tr -d ' ')
+			if [ "$size" -gt "$MAX_UNTRACKED_DIFF" ]; then
+				printf 'new file over 1 MiB, not shown: %s\n' "$f"
+				continue
+			fi
+		fi
+		rc=0
+		g diff --no-index --no-ext-diff --no-textconv --no-color -- /dev/null "$f" || rc=$?
+		[ "$rc" -le 1 ] || return "$rc"
+	done
+}
+
+cmd_diff() {
+	need_baseline
+	show_diff "$@" | tr '\000-\010\013-\037\177' '?'
+}
+
+cmd_accept() {
+	local reason="" n
+	while [ $# -gt 0 ]; do
+		case $1 in
+		-m)
+			[ $# -ge 2 ] || die "accept: -m needs a reason"
+			reason=$2
+			shift 2
+			;;
+		*) die "accept: unknown argument: $1" ;;
+		esac
+	done
+	[ -n "$reason" ] || die "accept needs -m <reason>"
+	need_baseline
+	refuse_git_entries
+	n=$(collect | wc -l | tr -d ' ')
+	if [ "$n" -eq 0 ]; then
+		echo "$prog: nothing changed; baseline stays $(baseline_label)" >&2
+		exit 1
+	fi
+	stage_all
+	g commit -q -m "$reason"
+	echo "$prog: accepted $n change(s), baseline $(g rev-parse --short HEAD)"
+}
+
+cmd_log() {
+	[ $# -eq 0 ] || die "log takes no arguments"
+	need_baseline
+	g log --format='%h %ci %s' -20 | tr '\000-\010\013-\037\177' '?'
+}
+
+cmd_restore() {
+	[ $# -gt 0 ] || die "restore needs at least one path"
+	need_baseline
+	local p rc=0
+	cd "$SK"
+	for p in "$@"; do
+		case $p in
+		/* | .. | ../* | */.. | */../*)
+			echo "not a path inside the skills tree: $p" >&2
+			rc=1
+			continue
+			;;
+		esac
+		if g ls-files --error-unmatch -- "$p" >/dev/null 2>&1; then
+			g checkout HEAD -- "$p"
+			echo "restored: $p"
+		elif [ -e "$p" ] || [ -L "$p" ]; then
+			echo "untracked: review and delete it yourself: $p"
+			rc=1
+		else
+			echo "not in the baseline: $p" >&2
+			rc=1
+		fi
+	done
+	exit "$rc"
+}
+
+cmd_notify() {
+	local count msg
+	cat >/dev/null 2>&1 || true
+	if [ ! -d "$GD" ]; then
+		echo '{}'
+		exit 0
+	fi
+	count=$( (collect | wc -l | tr -d ' ') 2>/dev/null) || count=""
+	if [[ $count =~ ^[0-9]+$ ]] && [ "$count" -gt 0 ]; then
+		msg="$count skill file(s) changed since the baseline. Run hermes-skills-diff."
+		if [ "${HERMES_SKILLS_DIFF_DRY_NOTIFY:-}" = 1 ]; then
+			echo "notify: $msg" >&2
+		else
+			/usr/bin/osascript -e "display notification \"$msg\" with title \"Hermes skills drift\"" \
+				>/dev/null 2>&1 || true
+		fi
+	fi
+	echo '{}'
+	exit 0
+}
+
+cmd=${1:-status}
+[ $# -eq 0 ] || shift
+case $cmd in
+init) cmd_init "$@" ;;
+status) cmd_status "$@" ;;
+diff) cmd_diff "$@" ;;
+accept) cmd_accept "$@" ;;
+log) cmd_log "$@" ;;
+restore) cmd_restore "$@" ;;
+notify) cmd_notify "$@" ;;
+-h | --help | help) usage ;;
+*)
+	usage >&2
+	exit 2
+	;;
+esac

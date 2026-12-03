@@ -349,6 +349,14 @@ All SSH authentication goes through the 1Password agent (`IdentityAgent` in `ssh
 - `HashKnownHosts yes` — hostnames in `known_hosts` are hashed
 - `ServerAliveInterval 60` — detects dead connections
 
+### Hermes Agent guardrails
+
+`~/.local/bin/hermes-pr-guard` is a Hermes `pre_tool_call` hook. It checks each command before the agent runs it on the dev VM.
+It blocks merges, approvals, force pushes and pushes to `main`. It lints the PR title and body before `gh pr create` and `gh pr edit`.
+It is defense in depth: the agent works as its own GitHub account, `backman-fyi`, so the ruleset's approval rule and required checks bind it.
+See [docs/hermes-agent-guardrails.md](docs/hermes-agent-guardrails.md) for the rules and how to operate it.
+`~/.local/bin/hermes-skills-diff` compares `~/.hermes/skills` with a reviewed baseline. It notifies at session start when VM sync-back changed a skill (doc section "Skills tamper check").
+
 ---
 
 ## CI/CD
