@@ -12,6 +12,23 @@ Host github-scape
   IdentityFile ~/.config/ssh/scape_github.pub
   IdentitiesOnly yes
 
+# Hermes Agent dev VM (GCP kontainer-devvm, IaC in kontainer/infra/dev-vm); 1Password: Private / kontainer-devvm agent
+# No public IP: reached through an IAP tunnel. No agent forwarding: code on the VM is untrusted.
+Host hermes-dev-vm
+  HostName hermes-dev-vm
+  User agent
+  IdentityFile ~/.config/ssh/kontainer-devvm-agent.pub
+  IdentitiesOnly yes
+  ForwardAgent no
+  ForwardX11 no
+  # Independent of the caller's env: the Hermes gateway runs without the login
+  # shell's PATH/HOME, and gcloud then falls back to /usr/bin/python3 (3.9, refused)
+  # and loses its credentials. Pin the binary, its Python and its config dir.
+  ProxyCommand /usr/bin/env CLOUDSDK_CONFIG=/Users/larsbackman/.config/gcloud CLOUDSDK_PYTHON=/Users/larsbackman/.config/gcloud/virtenv/bin/python3.14 /opt/homebrew/bin/gcloud compute start-iap-tunnel %h 22 --listen-on-stdin --project=kontainer-devvm --zone=europe-north1-a
+  ControlMaster auto
+  ControlPath ~/.ssh/cm-%r@%h:%p
+  ControlPersist 10m
+
 Host *
   IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
   ServerAliveInterval 60
