@@ -1,0 +1,2031 @@
+#!/usr/bin/python3 -I
+"""hermes-pr-guard: Hermes pre_tool_call hook that checks commands before they run.
+
+Purpose
+    Hermes Agent runs terminal commands on the dev VM. This hook sees each
+    command first, on the Mac. It blocks merges, approvals, force, delete
+    and implicit pushes, pushes to main or
+    master, mutating GitHub API calls, gh and git aliases, and shell tricks
+    that hide a command. Before "gh pr create" and "gh pr edit" it runs
+    pr-lint.sh in agent mode on the PR title and body.
+
+    This is defense in depth; GitHub permissions and the ruleset are the
+    boundary. The guard reads command text. It cannot see inside script
+    files, VM-side git config or hooks, or obfuscated code.
+
+    Since 1.2.0 it allows ready PRs and "gh pr ready": the human gate is
+    the approval and the merge, not the draft state.
+
+    Since 1.1.0 it also checks the values of git config keys and variables
+    that hold commands (core.pager, GIT_SSH_COMMAND and similar), blocks
+    config keys that redirect pushes, treats git send-pack like git push, and
+    blocks any other program that has gh or git at a command position in an
+    argument (script -c, tmux, ssh, flock), unless the program only handles
+    data (echo, grep, sed without "e"). A "$" or backtick inside single quotes
+    is literal; outside single quotes it marks text the shell builds, which
+    the guard cannot read.
+
+Protocol (Hermes shell hooks)
+    Hermes runs this file with no shell and a minimal environment. It writes
+    one JSON object on stdin:
+        {hook_event_name, tool_name, tool_input, session_id, cwd, profile, extra}
+    The guard checks the tools terminal (tool_input.command), process_manage
+    (tool_input.data when action is write or submit) and execute_code
+    (tool_input.code). It always exits 0 and prints one JSON line:
+        {}                                       allow
+        {"action": "block", "message": "..."}    block
+    Every block message names a rule id in brackets, for example
+    [guard.gh-merge], and says what to do instead. Any internal error blocks
+    with [guard.internal]. The hook entry sets fail_closed, so a crash or a
+    timeout also blocks.
+
+    The guard never runs files from ~/.hermes/skills. Hermes syncs that tree
+    back from the VM, so VM code could change it. pr-lint.sh is the dotfiles
+    copy next to this file.
+
+    Each block appends one JSON line to <HERMES_HOME>/logs/hermes-pr-guard.log
+    (default ~/.hermes/logs): ts, session_id, tool, rule, cmd_sha256. The log
+    never holds the command text.
+
+How to test
+    /usr/bin/python3 -I ~/.config/dotfiles/scripts/tests/test_hermes_pr_guard.py -v
+    hermes hooks test pre_tool_call --for-tool terminal --payload-file FILE
+        (FILE holds {"args": {"command": "gh pr merge 3"}})
+    hermes hooks doctor
+
+Docs: ~/.config/dotfiles/docs/hermes-agent-guardrails.md
+"""
+
+import datetime
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+GUARD_VERSION = "1.2.0"
+MAX_STDIN = 1024 * 1024
+MAX_TEXT = 262144
+MAX_DEPTH = 3
+MAX_NEST = 64
+MAX_MESSAGE = 2000
+LINT_TIMEOUT = 5
+LINT_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
+
+# Branches that only the human writes to, through a reviewed PR. The GitHub
+# ruleset protects main; master is listed so older repos get the same guard.
+PROTECTED = frozenset({"main", "master"})
+
+ADVICE = {
+    "guard.gh-merge": "Only the human approves and merges. Report the PR URL and wait for review.",
+    "guard.gh-approve": "Only the human approves. Use gh pr review --comment for feedback.",
+    "guard.gh-create-form": "Use: gh pr create --base <base> --title \"<title>\" --body-file - <<'EOF' ... EOF",
+    "guard.pr-body-unparseable": "The guard must read the title and body to lint them. Put the title in single quotes, or remove $ and backticks from it. Pass the body as a quoted heredoc: --body-file - <<'EOF'.",
+    "guard.pr-lint": "Fix these findings and run the command again:",
+    "guard.gh-api-write": "Use the gh pr or gh issue subcommands. Mutating API calls are blocked.",
+    "guard.http-write": "Use the gh pr or gh issue subcommands. Mutating API calls are blocked. If the target is not GitHub, write the URL literally and drop -K or --config.",
+    "guard.gh-admin": "Repository, release and workflow administration is for the human.",
+    "guard.gh-alias": "Call the core gh command directly. Aliases and extensions are blocked.",
+    "guard.push-no-verify": "Let the hooks run and fix what they report.",
+    "guard.push-protected": "Push to your feature branch and open a PR.",
+    "guard.push-force": "Add commits instead. For your own unreviewed branch use: git push --force-with-lease origin <branch>.",
+    "guard.push-delete": "The human deletes branches.",
+    "guard.push-implicit": "Name the remote and the branch: git push -u origin <branch>.",
+    "guard.git-alias": "Call the git subcommand directly. Do not change alias or hook settings.",
+    "guard.evasion": "Run the gh or git command directly as plain text, so the guard can check it. If the command only reads or edits text that names gh or git, use the file tools instead.",
+    "guard.code-shell": "Run gh and git through the terminal tool, so the guard can check them.",
+    "guard.unparseable": "Fix the quoting.",
+    "guard.too-large": "Split the command.",
+    "guard.internal": "Tell the user. Do not retry the same action in another form.",
+}
+
+# gh top-level commands from `gh --help`, gh 2.104.0 on the Mac (2026-12-03),
+# plus help and version. The VM has gh 2.106.0: a newer top-level command is
+# blocked as guard.gh-alias until this list is updated.
+GH_TOP = frozenset(
+    "auth browse codespace discussion gist issue org pr project release repo skill "
+    "cache run workflow co agent-task api attestation completion config copilot "
+    "gpg-key label licenses preview ruleset search secret ssh-key status variable "
+    "help version".split()
+)
+GH_PR_ALLOWED = frozenset(
+    "checkout co checks close comment create diff edit list lock unlock ready "
+    "reopen review status update-branch view".split()
+)
+GH_REPO_ALLOWED = frozenset("view clone list set-default fork".split())
+GH_RELEASE_ALLOWED = frozenset("view list download".split())
+GH_WORKFLOW_ALLOWED = frozenset("view list".split())
+GH_RULESET_ALLOWED = frozenset("view list check".split())
+GH_SECRET_WRITES = frozenset("set delete remove".split())
+
+# git sub-commands from `git --list-cmds=main,nohelpers`, Homebrew git 2.56.1
+# on the Mac (2026-12-03), plus lfs. Anything else is treated as an alias.
+GIT_KNOWN = frozenset(
+    "add am annotate apply archimport archive backfill bisect blame branch bugreport "
+    "bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout "
+    "write-tree checkout-index cherry cherry-pick clean clone column commit "
+    "commit-graph commit-tree config count-objects credential credential-cache "
+    "worktree credential-netrc credential-osxkeychain credential-store "
+    "cvsexportcommit cvsimport cvsserver daemon describe diagnose diff diff-files "
+    "diff-index diff-pairs diff-tree difftool whatchanged fast-export fast-import "
+    "fetch fetch-pack filter-branch fmt-merge-msg for-each-ref for-each-repo "
+    "format-patch format-rev fsck fsck-objects version gc get-tar-commit-id grep "
+    "hash-object help history hook http-backend http-fetch http-push imap-send "
+    "index-pack init init-db instaweb interpret-trailers jump last-modified log "
+    "ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base "
+    "merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive "
+    "merge-recursive-ours merge-recursive-theirs merge-resolve merge-subtree "
+    "merge-tree mergetool mktag mktree multi-pack-index mv name-rev notes p4 "
+    "pack-objects pack-redundant pack-refs patch-id pickaxe prune prune-packed pull "
+    "push quiltimport range-diff read-tree rebase receive-pack reflog refs remote "
+    "remote-ext remote-fd remote-ftp remote-ftps remote-http remote-https repack "
+    "replace replay repo request-pull rerere reset restore rev-list rev-parse revert "
+    "rm send-email send-pack verify-tag shell shortlog show show-branch show-index "
+    "show-ref sparse-checkout stage stash status stripspace submodule verify-pack "
+    "subtree switch symbolic-ref tag unpack-file unpack-objects update-index "
+    "update-ref update-server-info upload-archive verify-commit upload-pack "
+    "url-parse var lfs".split()
+)
+GIT_GLOBAL_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"})
+GIT_PUSH_VALUE = frozenset({"--repo", "-o", "--push-option", "--receive-pack", "--exec"})
+# Dangerous git push long options. git accepts unique prefixes of long
+# options, so a prefix of 4+ characters counts as the option.
+GIT_PUSH_DANGER = ("--no-verify", "--force", "--mirror", "--delete", "--prune", "--all", "--branches", "--tags")
+
+SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "mksh"})
+INTERP_RE = re.compile(r"^(python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node|nodejs|deno|bun)$")
+# Flags that take inline program code, per interpreter (version suffix removed).
+INTERP_CODE_FLAGS = {
+    "python": frozenset({"-c"}),
+    "perl": frozenset({"-e", "-E"}),
+    "ruby": frozenset({"-e"}),
+    "node": frozenset({"-e", "--eval", "-p", "--print"}),
+    "nodejs": frozenset({"-e", "--eval", "-p", "--print"}),
+    "bun": frozenset({"-e", "--eval", "-p", "--print"}),
+    "deno": frozenset(),
+}
+GH_GIT_TEXT_RE = re.compile(r"\b(gh|git)\b|api\.github\.com")
+GH_GIT_WORD_RE = re.compile(r"(?<![\w.-])(gh|git)(?![\w.-])")
+SPAWN_RE = re.compile(
+    r"\b(subprocess|os\.system|os\.popen|os\.exec\w*|os\.spawn\w*|pty\.spawn"
+    r"|asyncio\.create_subprocess_\w+|commands\.getoutput|child_process|execSync|execFileSync"
+    r"|spawnSync|Open3|IO\.popen|Bun\.spawn\w*|Deno\.(run|Command)|ProcessBuilder|Runtime\.getRuntime)\b"
+    r"|\b(system|exec|popen|spawn|execFile)\s*\(|%x[({\[]"
+)
+TARGET_RE = re.compile(r"([\'\"\[,`]\s*(gh|git)\b)|api\.github\.com")
+ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=")
+GLOB_RE = re.compile(r"[*?\[{]")
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+PUNCT_RE = re.compile(r"&>>|&>|<<<|<<|<>|<&|>>|>&|>\||[<>]|;;&|;;|;&|\|\||&&|\|&|[;&|()]")
+PUNCT_CHARS = frozenset("();<>|&")
+
+RESERVED = frozenset(
+    "if then else elif fi do done while until esac in function coproc ]] !".split()
+)
+SEGMENT_SKIP = frozenset({"for", "select", "case", "[["})
+FIND_EXEC = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+
+# pflag specs for gh pr sub-commands: short flag -> (long name, takes value).
+PR_CREATE_SPEC = {
+    "short": {"a": ("assignee", True), "B": ("base", True), "b": ("body", True),
+              "F": ("body-file", True), "H": ("head", True), "l": ("label", True),
+              "m": ("milestone", True), "p": ("project", True), "r": ("reviewer", True),
+              "T": ("template", True), "t": ("title", True), "R": ("repo", True),
+              "d": ("draft", False), "e": ("editor", False), "f": ("fill", False),
+              "w": ("web", False), "h": ("help", False)},
+    "long_value": frozenset("assignee base body body-file head label milestone project "
+                            "recover reviewer template title repo".split()),
+}
+PR_EDIT_SPEC = {
+    "short": {"t": ("title", True), "b": ("body", True), "F": ("body-file", True),
+              "B": ("base", True), "m": ("milestone", True), "R": ("repo", True),
+              "h": ("help", False)},
+    "long_value": frozenset("title body body-file base milestone add-assignee remove-assignee "
+                            "add-label remove-label add-project remove-project add-reviewer "
+                            "remove-reviewer repo".split()),
+}
+PR_REVIEW_SPEC = {
+    "short": {"b": ("body", True), "F": ("body-file", True), "R": ("repo", True),
+              "a": ("approve", False), "c": ("comment", False), "r": ("request-changes", False),
+              "h": ("help", False)},
+    "long_value": frozenset({"body", "body-file", "repo"}),
+}
+CREATE_FORM = frozenset({"fill", "fill-first", "fill-verbose", "web", "editor", "template", "recover"})
+GH_API_VALUE = frozenset({"-H", "--header", "-q", "--jq", "-t", "--template", "-p", "--preview",
+                          "--cache", "--hostname", "-R", "--repo"})
+CURL_VALUE_SHORT = frozenset("AbcCDeEhHKmoPQrtuUwxYyz")
+# curl long options that take a value (the common ones). An unknown long
+# option is assumed to take none, so its next word counts as a URL candidate.
+CURL_LONG_VALUE = frozenset(
+    "--header --data --data-ascii --data-binary --data-raw --data-urlencode --json --form "
+    "--form-string --upload-file --user --user-agent --cookie --cookie-jar --output --request "
+    "--url --referer --proxy --proxy-user --connect-to --resolve --cacert --cert --key "
+    "--max-time --connect-timeout --retry --retry-delay --retry-max-time --limit-rate "
+    "--interface --range --write-out --stderr --trace --trace-ascii --oauth2-bearer "
+    "--aws-sigv4 --variable --expand-url --expand-header --expand-data --method --config "
+    "--dump-header --output-dir --unix-socket --abstract-unix-socket --doh-url".split()
+)
+WGET_LONG_VALUE = frozenset(
+    "--output-document --output-file --append-output --header --user --password --http-user "
+    "--http-password --user-agent --post-data --post-file --body-data --body-file --method "
+    "--execute --config --load-cookies --save-cookies --directory-prefix --input-file "
+    "--timeout --tries --wait --referer".split()
+)
+WGET_VALUE_SHORT = frozenset("oaeiBOtTwQPUlARDIX")
+HTTPIE = frozenset({"http", "https", "xh", "xhs"})
+GITHUB_HOST_RE = re.compile(r"(^|[/@.])((api|uploads)\.)?github\.com\.?(?=[:/?#]|$)")
+
+# Literal "$" and backtick, as typed inside single quotes or escaped with a
+# backslash. The scanner swaps them for these private-use characters, so a
+# "$" left in a word always means a real shell expansion. lit() swaps back.
+S_DOLLAR = ""
+S_TICK = ""
+
+# Environment variables whose value git, a pager or ssh runs as a command.
+# The guard checks the value as a command.
+CMD_ENV = frozenset(
+    "GIT_PAGER PAGER GIT_EDITOR EDITOR VISUAL GIT_SEQUENCE_EDITOR GIT_EXTERNAL_DIFF GIT_SSH "
+    "GIT_SSH_COMMAND GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND LESSOPEN LESSCLOSE MANPAGER".split()
+)
+# Environment variables that change where git loads config, hooks or helpers.
+BLOCK_ENV = frozenset({"GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_CONFIG_PARAMETERS"})
+
+# git config keys (lower case, fnmatch patterns). BLOCK keys change git's
+# behavior out of sight and are blocked. CMD keys hold a command that git
+# runs later; the guard checks the value as a command.
+GIT_KEYS_BLOCK = (
+    "alias.*", "include.*", "includeif.*", "core.hookspath", "init.templatedir",
+    "remote.*.push", "remote.*.pushurl", "remote.*.mirror", "remote.*.vcs",
+    "url.*.insteadof", "url.*.pushinsteadof", "protocol.allow", "protocol.*.allow",
+    "push.default", "push.followtags", "push.recursesubmodules", "push.pushoption",
+    "push.negotiate", "push.usebitmaps",
+)
+GIT_KEYS_CMD = (
+    "core.pager", "pager.*", "core.editor", "sequence.editor", "core.fsmonitor",
+    "core.sshcommand", "core.askpass", "core.gitproxy", "core.alternaterefscommand",
+    "diff.external", "diff.*.command", "diff.*.textconv", "merge.*.driver", "filter.*",
+    "credential.helper", "credential.*.helper", "gpg.program", "gpg.*.program",
+    "difftool.*.cmd", "mergetool.*.cmd", "trailer.*.command", "trailer.*.cmd",
+    "sendemail.sendmailcmd", "sendemail.smtpserver", "sendemail.tocmd", "sendemail.cccmd",
+    "sendemail.headercmd", "uploadpack.packobjectshook", "browser.*.cmd", "browser.*.path",
+    "man.*.cmd", "hook.*.command", "submodule.*.update",
+    "remote.*.receivepack", "remote.*.uploadpack",
+)
+# git sub-command options whose value is a command: sub -> (long names, short letters).
+GIT_CMD_FLAGS = {
+    "difftool": (frozenset({"--extcmd"}), "x"),
+    "filter-branch": (frozenset({"--env-filter", "--tree-filter", "--index-filter", "--parent-filter",
+                                 "--msg-filter", "--commit-filter", "--tag-name-filter", "--setup"}), ""),
+    "push": (frozenset({"--receive-pack", "--exec"}), ""),
+    "send-pack": (frozenset({"--receive-pack", "--exec"}), ""),
+    "fetch": (frozenset({"--upload-pack"}), ""),
+    "pull": (frozenset({"--upload-pack"}), ""),
+    "clone": (frozenset({"--upload-pack"}), "u"),
+    "ls-remote": (frozenset({"--upload-pack"}), ""),
+    "archive": (frozenset({"--exec"}), ""),
+    "send-email": (frozenset({"--sendmail-cmd", "--smtp-server", "--to-cmd", "--cc-cmd", "--header-cmd"}), ""),
+}
+
+# Commands that never run their arguments as commands. Any other command
+# with gh or git at a command position in an argument is blocked as evasion.
+DATA_SAFE = frozenset(
+    "echo printf grep egrep fgrep rg ag ack cat bat head tail wc less more man info which "
+    "whereis type test [ [[ true false ls tree jq yq sort uniq cut tr diff cmp comm basename "
+    "dirname realpath readlink file stat mkdir rmdir cd pushd popd touch rm chmod column "
+    "fold fmt nl rev paste join expand unexpand hexdump xxd od strings sha1sum sha256sum "
+    "shasum md5 md5sum cksum date sleep pwd whoami id hostname uname printenv apropos whatis "
+    "tldr brew apt apt-cache dpkg pip pip3 wc diffstat colordiff".split()
+)
+# gh or git at a command position inside an argument: at the start, or after
+# a separator, quote, bracket, "!", "=" or "$(", with an optional path.
+CMDPOS_RE = re.compile(r"(?:^|[\s;&|(){}`'\"!=,]|\$\()\s*(?:[^\s;&|(){}'\"`!=,]*/)?(gh|git)(?=$|[\s;&|(){}'\"`])")
+# A substitution that resolves the path of gh or git, as used to copy it.
+RESOLVE_RE = re.compile(r"^\s*(which|whereis|command\s+-[vV]|type\s+-[aPp]+|realpath|readlink(\s+-\w+)*)\s+(\S*/)?(gh|git)\s*$")
+# Programs that run commands later or in another session.
+SCHEDULERS = frozenset({"at", "batch"})
+# Interactive programs that accept commands on stdin (REPLs, database shells,
+# debuggers). Started in the background or with a pty, they would run
+# process_manage input that the guard checks only as text.
+REPLS = frozenset(
+    "irb pry ipython ipython3 bpython jshell ghci lua luajit php sqlite3 psql mysql tclsh wish "
+    "gdb lldb R julia scala erl iex node nodejs deno bun".split()
+)
+AWKS = frozenset({"awk", "gawk", "mawk", "nawk"})
+VERSION_FLAGS = frozenset({"-V", "-VV", "--version", "-v", "-h", "--help", "-help", "--help-all"})
+AWK_EXEC_RE = re.compile(r"\bsystem\s*\(|\|\s*(getline|\")|\|&")
+# GNU sed runs commands with the "e" command and the "e" flag of "s".
+SED_E_CMD = re.compile(r"(?:^|[;{}\n])\s*(?:[0-9$]+|/(?:[^/\\]|\\.)*/)?(?:,(?:[0-9$]+|/(?:[^/\\]|\\.)*/))?\s*!?\s*e(?:\s|;|}|$)")
+SED_S_E = re.compile(r"s(.)(?:(?!\1)[^\\]|\\.)*\1(?:(?!\1)[^\\]|\\.)*\1[gpIiMm0-9w]*e")
+
+
+class Block(Exception):
+    """A decision to block, with a rule id, a reason and optional detail lines."""
+
+    def __init__(self, rule, reason, detail=""):
+        super().__init__(rule)
+        self.rule = rule
+        self.reason = reason
+        self.detail = detail
+
+
+class Unparseable(ValueError):
+    """The scanner or shlex could not tokenize the text."""
+
+
+class Heredoc:
+    __slots__ = ("quoted", "body", "terminated")
+
+    def __init__(self, quoted, body, terminated):
+        self.quoted = quoted
+        self.body = body
+        self.terminated = terminated
+
+
+def lit(text):
+    """Turn the scanner's literal-$ and literal-backtick markers back into the characters."""
+    return text.replace(S_DOLLAR, "$").replace(S_TICK, "`")
+
+
+def clip(text, limit=40):
+    """Remove control characters and cap user text before it enters a message."""
+    text = CONTROL_RE.sub("", lit(str(text)))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def evasion(reason):
+    return Block("guard.evasion", reason)
+
+
+# ---------------------------------------------------------------------------
+# Scanning helpers
+# ---------------------------------------------------------------------------
+
+def _word_start(text, i):
+    return i == 0 or text[i - 1] in " \t\n;&|()<>"
+
+
+def _skip_squote(text, i):
+    j = text.find("'", i)
+    if j < 0:
+        raise Unparseable("unbalanced single quote")
+    return j + 1
+
+
+def _skip_ansi(text, i):
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            return i + 1
+        i += 1
+    raise Unparseable("unbalanced $' quote")
+
+
+def _skip_dquote(text, i, nest):
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == '"':
+            return i + 1
+        if c == "`":
+            i = _find_close(text, i + 1, "`", nest + 1) + 1
+            continue
+        if c == "$" and text.startswith("$(", i):
+            i = _find_close(text, i + 2, ")", nest + 1) + 1
+            continue
+        i += 1
+    raise Unparseable("unbalanced double quote")
+
+
+def _find_close(text, i, closer, nest):
+    """Return the index of the closer of a $( ... ) or backtick body that starts at i."""
+    if nest > MAX_NEST:
+        raise Unparseable("nested too deep")
+    depth = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if closer == "`" and c == "`":
+            return i
+        if c == "'":
+            i = _skip_squote(text, i + 1)
+            continue
+        if c == '"':
+            i = _skip_dquote(text, i + 1, nest)
+            continue
+        if c == "$" and text.startswith("$'", i):
+            i = _skip_ansi(text, i + 2)
+            continue
+        if c == "$" and text.startswith("$(", i):
+            i = _find_close(text, i + 2, ")", nest + 1) + 1
+            continue
+        if c == "`":
+            i = _find_close(text, i + 1, "`", nest + 1) + 1
+            continue
+        if c == "#" and _word_start(text, i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if closer == ")":
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                if depth == 0:
+                    return i
+                depth -= 1
+        i += 1
+    raise Unparseable("unbalanced substitution")
+
+
+def _parse_delim(text, j):
+    """Parse a heredoc delimiter word at j. Return (word, quoted, end) or None."""
+    n = len(text)
+    word = []
+    quoted = False
+    while j < n:
+        c = text[j]
+        if c in " \t\n;&|()<>":
+            break
+        if c == "'":
+            e = text.find("'", j + 1)
+            if e < 0:
+                return None
+            word.append(text[j + 1:e])
+            quoted = True
+            j = e + 1
+            continue
+        if c == '"':
+            e = j + 1
+            part = []
+            while e < n and text[e] != '"':
+                if text[e] == "\\" and e + 1 < n:
+                    part.append(text[e + 1])
+                    e += 2
+                    continue
+                part.append(text[e])
+                e += 1
+            if e >= n:
+                return None
+            word.append("".join(part))
+            quoted = True
+            j = e + 1
+            continue
+        if c == "\\":
+            if j + 1 < n:
+                word.append(text[j + 1])
+            quoted = True
+            j += 2
+            continue
+        word.append(c)
+        j += 1
+    if not word:
+        return None
+    return "".join(word), quoted, j
+
+
+def _skip_arith(text, i):
+    """i points at '((' ; return the index after the matching '))', or len(text)."""
+    depth = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+# ---------------------------------------------------------------------------
+# The analyzer
+# ---------------------------------------------------------------------------
+
+class Guard:
+    def __init__(self, lint_path, interactive=False):
+        self.heredocs = []
+        self.nonce = "__HD" + secrets.token_hex(6) + "_"
+        self.placeholder_re = re.compile(re.escape(self.nonce) + r"([0-9]+)__")
+        # Command substitutions become "$<sub_tag><k>__"; sub_bodies[k] holds the body.
+        self.sub_tag = "__SUB" + secrets.token_hex(6) + "_"
+        self.sub_re = re.compile(re.escape("$" + self.sub_tag) + r"([0-9]+)__")
+        self.sub_bodies = []
+        self.lint_path = lint_path
+        # True when the terminal call runs in the background or with a pty.
+        self.interactive = interactive
+
+    def sub_placeholder(self, body):
+        self.sub_bodies.append(body)
+        return "$%s%d__" % (self.sub_tag, len(self.sub_bodies) - 1)
+
+    # -- step 2: heredocs ---------------------------------------------------
+    def extract_heredocs(self, text):
+        out = []
+        n = len(text)
+        i = 0
+        pending = []
+        stack = []  # "d" double quote, "b" backtick, [depth] for $( ... )
+        while i < n:
+            c = text[i]
+            top = stack[-1] if stack else None
+            if top == "d":
+                if c == "\\":
+                    out.append(text[i:i + 2])
+                    i += 2
+                elif c == '"':
+                    stack.pop()
+                    out.append(c)
+                    i += 1
+                elif text.startswith("$((", i):
+                    e = _skip_arith(text, i + 1)
+                    out.append(text[i:e])
+                    i = e
+                elif text.startswith("$(", i):
+                    stack.append([0])
+                    out.append("$(")
+                    i += 2
+                elif c == "`":
+                    stack.append("b")
+                    out.append(c)
+                    i += 1
+                else:
+                    out.append(c)
+                    i += 1
+                continue
+            if c == "\\":
+                out.append(text[i:i + 2])
+                i += 2
+                continue
+            if c == "'":
+                j = text.find("'", i + 1)
+                if j < 0:
+                    out.append(text[i:])
+                    break
+                out.append(text[i:j + 1])
+                i = j + 1
+                continue
+            if text.startswith("$'", i):
+                try:
+                    j = _skip_ansi(text, i + 2)
+                except Unparseable:
+                    out.append(text[i:])
+                    break
+                out.append(text[i:j])
+                i = j
+                continue
+            if c == '"':
+                stack.append("d")
+                out.append(c)
+                i += 1
+                continue
+            if text.startswith("$((", i) or (text.startswith("((", i) and _word_start(text, i)):
+                start = i + 1 if c == "$" else i
+                e = _skip_arith(text, start)
+                out.append(text[i:e])
+                i = e
+                continue
+            if text.startswith("$(", i):
+                stack.append([0])
+                out.append("$(")
+                i += 2
+                continue
+            if c == "`":
+                if top == "b":
+                    stack.pop()
+                else:
+                    stack.append("b")
+                out.append(c)
+                i += 1
+                continue
+            if isinstance(top, list):
+                if c == "(":
+                    top[0] += 1
+                elif c == ")":
+                    if top[0] == 0:
+                        stack.pop()
+                    else:
+                        top[0] -= 1
+            if c == "#" and _word_start(text, i):
+                j = text.find("\n", i)
+                j = n if j < 0 else j
+                out.append(text[i:j])
+                i = j
+                continue
+            if text.startswith("<<<", i):
+                out.append("<<<")
+                i += 3
+                continue
+            if text.startswith("<<", i):
+                j = i + 2
+                strip = False
+                if j < n and text[j] == "-":
+                    strip = True
+                    j += 1
+                while j < n and text[j] in " \t":
+                    j += 1
+                parsed = _parse_delim(text, j)
+                if parsed is None:
+                    out.append("<<")
+                    i += 2
+                    continue
+                delim, quoted, end = parsed
+                if not quoted and self.placeholder_re.fullmatch(delim):
+                    out.append(text[i:end])
+                    i = end
+                    continue
+                k = len(self.heredocs)
+                self.heredocs.append(Heredoc(quoted, "", False))
+                pending.append((k, delim, strip))
+                out.append(" << %s%d__ " % (self.nonce, k))
+                i = end
+                continue
+            if c == "\n":
+                out.append("\n")
+                i += 1
+                for k, delim, strip in pending:
+                    lines = []
+                    terminated = False
+                    while i < n:
+                        j = text.find("\n", i)
+                        line = text[i:] if j < 0 else text[i:j]
+                        i = n if j < 0 else j + 1
+                        cmp = line.lstrip("\t") if strip else line
+                        if cmp == delim:
+                            terminated = True
+                            break
+                        lines.append(cmp)
+                    body = "\n".join(lines) + ("\n" if lines else "")
+                    h = self.heredocs[k]
+                    h.body = body
+                    h.terminated = terminated
+                pending = []
+                continue
+            out.append(c)
+            i += 1
+        return "".join(out), [k for k, _, _ in pending]
+
+    # -- step 3: substitutions ---------------------------------------------
+    def scan_substitutions(self, text, heredoc_mode=False):
+        """Replace substitutions with placeholders and literal $ or backticks with markers.
+
+        Return (text, bodies). In heredoc mode only the bodies matter.
+        """
+        out = []
+        subs = []
+        n = len(text)
+        i = 0
+        in_dq = False
+        while i < n:
+            c = text[i]
+            if heredoc_mode or in_dq:
+                if c == "\\":
+                    nxt = text[i + 1:i + 2]
+                    if in_dq and not heredoc_mode and nxt in ("$", "`"):
+                        out.append(S_DOLLAR if nxt == "$" else S_TICK)
+                    else:
+                        out.append(text[i:i + 2])
+                    i += 2
+                    continue
+                if in_dq and c == '"':
+                    in_dq = False
+                    out.append(c)
+                    i += 1
+                    continue
+                if text.startswith("$(", i):
+                    e = _find_close(text, i + 2, ")", 1)
+                    subs.append(text[i + 2:e])
+                    out.append(self.sub_placeholder(text[i + 2:e]))
+                    i = e + 1
+                    continue
+                if c == "`":
+                    e = _find_close(text, i + 1, "`", 1)
+                    subs.append(text[i + 1:e])
+                    out.append(self.sub_placeholder(text[i + 1:e]))
+                    i = e + 1
+                    continue
+                out.append(c)
+                i += 1
+                continue
+            if c == "\\":
+                if text.startswith("\\\n", i):
+                    i += 2
+                    continue
+                nxt = text[i + 1:i + 2]
+                if nxt in ("$", "`"):
+                    out.append(S_DOLLAR if nxt == "$" else S_TICK)
+                else:
+                    out.append(text[i:i + 2])
+                i += 2
+                continue
+            if c == "'":
+                e = _skip_squote(text, i + 1)
+                out.append(text[i:e].replace("$", S_DOLLAR).replace("`", S_TICK))
+                i = e
+                continue
+            if text.startswith("$'", i):
+                e = _skip_ansi(text, i + 2)
+                out.append(text[i:e])
+                i = e
+                continue
+            if c == '"':
+                in_dq = True
+                out.append(c)
+                i += 1
+                continue
+            if c == "#" and _word_start(text, i):
+                j = text.find("\n", i)
+                i = n if j < 0 else j
+                continue
+            if c == "\n":
+                out.append(" ; ")
+                i += 1
+                continue
+            if text.startswith("<(", i) or text.startswith(">(", i):
+                e = _find_close(text, i + 2, ")", 1)
+                subs.append(text[i + 2:e])
+                out.append(" __PROCSUB__ ")
+                i = e + 1
+                continue
+            if text.startswith("$(", i):
+                e = _find_close(text, i + 2, ")", 1)
+                subs.append(text[i + 2:e])
+                out.append(self.sub_placeholder(text[i + 2:e]))
+                i = e + 1
+                continue
+            if c == "`":
+                e = _find_close(text, i + 1, "`", 1)
+                subs.append(text[i + 1:e])
+                out.append(self.sub_placeholder(text[i + 1:e]))
+                i = e + 1
+                continue
+            out.append(c)
+            i += 1
+        if in_dq:
+            raise Unparseable("unbalanced double quote")
+        return "".join(out), subs
+
+    # -- step 4: tokenize ---------------------------------------------------
+    @staticmethod
+    def tokenize(text):
+        lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        lex.commenters = ""
+        tokens = []
+        for tok in lex:
+            if tok and all(ch in PUNCT_CHARS for ch in tok):
+                tokens.extend(("P", p) for p in PUNCT_RE.findall(tok))
+            else:
+                tokens.append(("W", tok))
+        return tokens
+
+    def split_commands(self, tokens):
+        """Yield (words, stdin) per simple command. stdin is (kind, value) or None."""
+        cmds = []
+        cur = []
+        stdin = None
+        i = 0
+        n = len(tokens)
+        while i < n:
+            kind, tok = tokens[i]
+            if kind == "W" and tok in ("{", "}", "!"):
+                kind = "P"
+            if kind == "P" and ("<" in tok or ">" in tok):
+                target = tokens[i + 1][1] if i + 1 < n and tokens[i + 1][0] == "W" else ""
+                if cur and cur[-1].isdigit():
+                    cur.pop()
+                if tok == "<<":
+                    m = self.placeholder_re.fullmatch(target)
+                    stdin = ("heredoc", int(m.group(1))) if m else ("file", target)
+                elif tok == "<<<":
+                    stdin = ("herestring", target)
+                elif tok in ("<", "<&", "<>"):
+                    stdin = ("file", target)
+                i += 2 if target or (i + 1 < n and tokens[i + 1][0] == "W") else 1
+                continue
+            if kind == "P":
+                if cur:
+                    cmds.append((cur, stdin))
+                cur = []
+                stdin = ("pipe", None) if tok in ("|", "|&") else None
+                i += 1
+                continue
+            cur.append(tok)
+            i += 1
+        if cur:
+            cmds.append((cur, stdin))
+        return cmds
+
+    # -- driver ------------------------------------------------------------
+    def analyze_text(self, text, depth):
+        if depth > MAX_DEPTH:
+            raise evasion("Command substitutions or nested shells go more than %d levels deep." % MAX_DEPTH)
+        # Text taken from a word is shell text again: a literal $ in the word
+        # is an expansion when this text runs.
+        text = lit(text)
+        first = len(self.heredocs)
+        try:
+            stripped, _ = self.extract_heredocs(text)
+            scanned, subs = self.scan_substitutions(stripped)
+            tokens = self.tokenize(scanned)
+        except ValueError:  # Unparseable, or shlex "No closing quotation"
+            self.unparseable(text)
+            return
+        for h in self.heredocs[first:]:
+            if not h.terminated:
+                # bash treats an unterminated body as data. The guard also
+                # checks it as commands, in case the "<<" was not a heredoc.
+                if h.body:
+                    self.analyze_text(h.body, depth + 1)
+            elif not h.quoted:
+                try:
+                    _, hsubs = self.scan_substitutions(h.body, heredoc_mode=True)
+                except ValueError:
+                    self.unparseable(h.body)
+                    continue
+                for s in hsubs:
+                    self.analyze_text(s, depth + 1)
+        for s in subs:
+            self.analyze_text(s, depth + 1)
+        for words, stdin in self.split_commands(tokens):
+            self.analyze_simple(words, stdin, depth)
+
+    @staticmethod
+    def unparseable(text):
+        if GH_GIT_WORD_RE.search(text):
+            raise Block("guard.unparseable",
+                        "The guard cannot tokenize this command (for example an unbalanced quote), and it names gh or git.")
+
+    # -- step 5: simple commands -------------------------------------------
+    def analyze_simple(self, words, stdin, depth, appended=False, assigns=None):
+        assigns = list(assigns or [])
+        all_words = list(words)
+        i = 0
+        while i < len(words):
+            w = words[i]
+            if ASSIGN_RE.match(w):
+                self.check_assign(w, depth)
+                assigns.append(w.split("=", 1)[0])
+                i += 1
+                continue
+            if w in SEGMENT_SKIP:
+                return
+            if w in RESERVED:
+                i += 1
+                continue
+            break
+        words = words[i:]
+        while words:
+            cmd = words[0]
+            if cmd == "" or "$" in cmd or "`" in cmd:
+                raise evasion("The command name comes from a variable, a substitution or an empty string, so the guard cannot see which program runs.")
+            if GLOB_RE.search(cmd) and cmd not in ("[", "[["):
+                raise evasion("The command name contains a glob or brace pattern, so the guard cannot see which program runs.")
+            base = cmd.rsplit("/", 1)[-1]
+            args = words[1:]
+            if base in ("eval", "alias"):
+                raise evasion("%s runs text that the guard cannot check as a command." % base)
+            if base.startswith("-") and any(a in FIND_EXEC for a in words):
+                self.find_exec(words, depth)
+                return
+            unwrapped = self.unwrap(base, args, assigns, depth)
+            if unwrapped is None:
+                break
+            if unwrapped == "stop":
+                return
+            words, flag = unwrapped
+            appended = appended or flag
+            continue
+        base = words[0].rsplit("/", 1)[-1] if words else None
+        self.check_resolve(all_words, base)
+        if not words:
+            return
+        args = words[1:]
+        handled = True
+        if base == "gh":
+            self.analyze_gh(args, stdin, appended)
+        elif base == "git":
+            self.analyze_git(args, assigns, depth, appended)
+        elif base in ("curl", "wget"):
+            self.http_write(base, args)
+        elif base in HTTPIE:
+            self.httpie(base, args, stdin)
+        elif base in SHELLS:
+            handled = self.shell(args, stdin, depth)
+        elif INTERP_RE.match(base):
+            handled = self.interpreter(base, args, stdin)
+        elif base == "find":
+            self.find_exec(args, depth)
+        elif base in ("export", "declare", "typeset", "local", "readonly"):
+            for a in args:
+                if not a.startswith("-"):
+                    self.check_assign(a, depth)
+        elif base in AWKS:
+            self.awk(base, args)
+        elif base in SCHEDULERS:
+            raise evasion("%s runs commands later, outside the guard." % base)
+        elif base == "crontab":
+            if any(a not in ("-l", "-u") for a in args) or not args:
+                raise evasion("crontab installs commands that run later, outside the guard.")
+        elif base == "sed":
+            handled = not any(SED_E_CMD.search(a) or SED_S_E.search(a) for a in args)
+        else:
+            handled = base in DATA_SAFE
+        if self.interactive and base in REPLS and not INTERP_RE.match(base):
+            raise evasion("%s in the background or with a pty takes commands from process_manage input." % clip(base, 20))
+        if not handled:
+            self.runner_check(base, args)
+
+    def check_assign(self, word, depth):
+        """Check NAME=value (or a bare NAME from export) for git config or command variables."""
+        name, eq, value = word.partition("=")
+        name = name.rstrip("+").split("[", 1)[0]
+        if name.startswith("GIT_CONFIG") or name in BLOCK_ENV:
+            raise Block("guard.git-alias", "Setting %s can add git aliases, a hooks path or other config." % clip(name))
+        if eq and name in CMD_ENV and value:
+            if name in ("LESSOPEN", "LESSCLOSE"):
+                value = value.lstrip("|-")
+            self.analyze_text(value, depth + 1)
+
+    def check_resolve(self, words, base):
+        """Block a command that takes the path of gh or git from a substitution."""
+        if base in DATA_SAFE:
+            return
+        for w in words:
+            for m in self.sub_re.finditer(w):
+                body = self.sub_bodies[int(m.group(1))].replace('"', "").replace("'", "")
+                if RESOLVE_RE.match(body):
+                    raise evasion("A substitution looks up the path of gh or git for %s, which can copy or rename it."
+                                  % clip(base or "a variable", 20))
+
+    @staticmethod
+    def runner_check(base, args):
+        """Block gh or git at a command position in an argument of a command that may run it."""
+        for a in args:
+            if CMDPOS_RE.search(a):
+                raise evasion("%s may run gh or git from its arguments, so the guard cannot check that command."
+                              % clip(base, 20))
+
+    @staticmethod
+    def awk(base, args):
+        for a in args:
+            if GH_GIT_TEXT_RE.search(a) and AWK_EXEC_RE.search(a):
+                raise evasion("%s code that runs a command naming gh or git hides it from the guard." % base)
+
+    def unwrap(self, base, args, assigns, depth):
+        """Return (inner words, appended) for a wrapper, "stop" to allow, or None."""
+        if base in ("command", "builtin"):
+            rest = []
+            for idx, a in enumerate(args):
+                if a == "--":
+                    rest = args[idx + 1:]
+                    break
+                if a.startswith("-") and len(a) > 1:
+                    if "v" in a or "V" in a:
+                        return "stop"
+                    continue
+                rest = args[idx:]
+                break
+            return rest, False
+        if base == "exec":
+            return _skip_opts(args, "a"), False
+        if base == "env":
+            return self.unwrap_env(args, assigns, depth)
+        if base in ("nohup", "setsid"):
+            return _skip_opts(args, ""), False
+        if base == "busybox":
+            return args, False
+        if base == "time":
+            return _skip_opts(args, "of"), False
+        if base == "timeout":
+            rest = _skip_opts(args, "sk", ("--signal", "--kill-after"))
+            return rest[1:], False
+        if base == "nice":
+            rest = list(args)
+            while rest and re.match(r"^-[0-9]+$", rest[0]):
+                rest = rest[1:]
+            return _skip_opts(rest, "n", ("--adjustment",)), False
+        if base == "stdbuf":
+            return _skip_opts(args, "ioe", ("--input", "--output", "--error")), False
+        if base in ("sudo", "doas"):
+            return _skip_opts(args, "ugCDprtTU", ("--user", "--group", "--close-from", "--chdir",
+                                                   "--prompt", "--role", "--type", "--command-timeout",
+                                                   "--other-user", "--host")), False
+        if base == "watch":
+            direct = any(a in ("-x", "--exec") or (a.startswith("-") and not a.startswith("--") and "x" in a)
+                         for a in args[:_first_positional(args, "n", ("--interval",))])
+            rest = _skip_opts(args, "n", ("--interval",))
+            if not direct and rest:
+                self.analyze_text(" ".join(rest), depth + 1)
+                return "stop"
+            return rest, False
+        if base == "xargs":
+            rest = _skip_opts(args, "InLPsdEa", ("--arg-file", "--delimiter", "--max-args", "--max-lines",
+                                                 "--max-procs", "--max-chars", "--eof", "--process-slot-var"))
+            return (rest or ["echo"]), True
+        return None
+
+    def unwrap_env(self, args, assigns, depth):
+        i = 0
+        n = len(args)
+        while i < n:
+            a = args[i]
+            if a == "--":
+                i += 1
+                break
+            if a == "-":
+                i += 1
+                continue
+            if ASSIGN_RE.match(a):
+                self.check_assign(a, depth)
+                assigns.append(a.split("=", 1)[0])
+                i += 1
+                continue
+            if a.startswith("--split-string=") or a in ("-S", "--split-string") or (a.startswith("-S") and not a.startswith("--")):
+                if a.startswith("--split-string="):
+                    s = a.split("=", 1)[1]
+                    i += 1
+                elif a in ("-S", "--split-string"):
+                    s = args[i + 1] if i + 1 < n else ""
+                    i += 2
+                else:
+                    s = a[2:]
+                    i += 1
+                rest = args[i:]
+                self.analyze_text(" ".join([s] + [shlex.quote(r) for r in rest]), depth + 1)
+                return "stop"
+            if a in ("-u", "-C", "-P", "--unset", "--chdir"):
+                i += 2
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+            break
+        return args[i:], False
+
+    def find_exec(self, args, depth):
+        i = 0
+        n = len(args)
+        while i < n:
+            if args[i] in FIND_EXEC:
+                j = i + 1
+                while j < n and args[j] not in (";", "+"):
+                    j += 1
+                if j > i + 1:
+                    self.analyze_simple(args[i + 1:j], None, depth, appended=True)
+                i = j + 1
+                continue
+            i += 1
+
+    def shell(self, args, stdin, depth):
+        c_flag = False
+        s_flag = False
+        dash = False
+        i = 0
+        n = len(args)
+        while i < n:
+            a = args[i]
+            if a == "--":
+                i += 1
+                break
+            if a == "-":
+                dash = True
+                i += 1
+                break
+            if a in ("--version", "--help"):
+                return True
+            if a == "--command" or a.startswith("--command="):
+                s = a.split("=", 1)[1] if "=" in a else (args[i + 1] if i + 1 < n else "")
+                self.analyze_text(s, depth + 1)
+                return True
+            if a.startswith("--"):
+                i += 2 if a in ("--rcfile", "--init-file", "--init-command") else 1
+                continue
+            if a[0] in "-+" and len(a) > 1:
+                if a[0] == "-" and "c" in a[1:]:
+                    c_flag = True
+                if a[0] == "-" and "s" in a[1:]:
+                    s_flag = True
+                i += 2 if a[-1] in "oO" else 1
+                continue
+            break
+        rest = args[i:]
+        if c_flag:
+            if rest:
+                self.analyze_text(rest[0], depth + 1)
+            return True
+        if s_flag or dash or not rest:
+            raise evasion("The shell reads its commands from stdin, which hides them from the guard.")
+        return False
+
+    def interpreter(self, base, args, stdin):
+        name = re.sub(r"[0-9.]+$", "", base)
+        flags = INTERP_CODE_FLAGS.get(name, frozenset())
+        letters = "".join(f[1] for f in flags if len(f) == 2)
+        codes = []
+        has_operand = False
+        i = 0
+        n = len(args)
+        while i < n:
+            a = args[i]
+            nxt = args[i + 1] if i + 1 < n else ""
+            if a in flags:
+                codes.append(nxt)
+                i += 2
+                continue
+            if a.startswith("--") and a.split("=", 1)[0] in flags and "=" in a:
+                codes.append(a.split("=", 1)[1])
+                i += 1
+                continue
+            if a.startswith("-") and not a.startswith("--") and len(a) > 2:
+                # A short cluster such as perl -ne CODE, or attached code: python3 -cCODE.
+                hit = next((idx for idx, ch in enumerate(a[1:]) if ch in letters), None)
+                if hit is not None:
+                    tail = a[hit + 2:]
+                    if tail:
+                        codes.append(tail)
+                        i += 1
+                    else:
+                        codes.append(nxt)
+                        i += 2
+                    continue
+            if a == "-m":
+                has_operand = True
+                break
+            if a == "-":
+                break
+            if not a.startswith("-"):
+                if name in ("deno", "bun") and a == "eval":
+                    codes.append(nxt)
+                    i += 2
+                    continue
+                has_operand = True
+                break
+            i += 1
+        if stdin and stdin[0] == "heredoc":
+            h = self.heredocs[stdin[1]] if stdin[1] < len(self.heredocs) else None
+            codes.append(h.body if h else "")
+        elif stdin and stdin[0] == "herestring":
+            codes.append(stdin[1] or "")
+        for code in codes:
+            if GH_GIT_TEXT_RE.search(code):
+                raise evasion("%s code that names gh, git or api.github.com hides the command from the guard." % clip(base, 20))
+        if not codes and not has_operand and stdin and stdin[0] == "pipe":
+            raise evasion("%s reads its program from a pipe, which hides it from the guard." % clip(base, 20))
+        if self.interactive and (("-i" in args) or (not codes and not has_operand and not stdin
+                                                     and not any(a in VERSION_FLAGS for a in args))):
+            raise evasion("%s without a script, in the background or with a pty, takes code from process_manage input."
+                          % clip(base, 20))
+        return bool(codes)
+
+    # -- step 6 and 7: gh --------------------------------------------------
+    def analyze_gh(self, args, stdin, appended):
+        positions = []
+        i = 0
+        n = len(args)
+        while i < n and len(positions) < 2:
+            a = args[i]
+            if a in ("-R", "--repo"):
+                i += 2
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+            positions.append(i)
+            if args[positions[0]] == "api":
+                break
+            i += 1
+        if not positions:
+            return
+        group = args[positions[0]]
+        if group in ("alias", "extension", "ext"):
+            raise Block("guard.gh-alias", "gh %s manages aliases or extensions, which can hide other commands." % group)
+        if group not in GH_TOP:
+            raise Block("guard.gh-alias", "\"gh %s\" is not a core gh command, so it is likely an alias or extension." % clip(group))
+        if group == "api":
+            self.gh_api(args[positions[0] + 1:])
+            if appended:
+                raise evasion("xargs or find adds arguments to this gh command that the guard cannot see.")
+            return
+        sub = args[positions[1]] if len(positions) > 1 else None
+        rest = [a for idx, a in enumerate(args) if idx not in positions]
+        if group == "pr" and sub is not None:
+            if sub == "merge":
+                raise Block("guard.gh-merge", "gh pr merge merges a pull request.")
+            if sub == "revert":
+                raise Block("guard.gh-create-form", "gh pr revert opens a PR in a form the guard cannot lint.")
+            if sub == "review":
+                opts, _ = parse_pflags(rest, PR_REVIEW_SPEC)
+                if any(name == "approve" for name, _ in opts) or any(
+                        a in ("-a", "--approve") or a.startswith("--approve=") for a in rest):
+                    raise Block("guard.gh-approve", "gh pr review --approve approves a pull request.")
+            if sub not in GH_PR_ALLOWED:
+                raise Block("guard.gh-alias", "\"gh pr %s\" is not a known gh pr sub-command." % clip(sub))
+            if sub == "create":
+                self.gh_create(rest, stdin, appended)
+            elif sub == "edit":
+                self.gh_edit(rest, stdin, appended)
+        elif group == "repo" and sub is not None and sub not in GH_REPO_ALLOWED:
+            raise Block("guard.gh-admin", "gh repo %s changes repository settings or data." % clip(sub))
+        elif group == "release" and sub is not None and sub not in GH_RELEASE_ALLOWED:
+            raise Block("guard.gh-admin", "gh release %s changes releases." % clip(sub))
+        elif group == "workflow" and sub is not None and sub not in GH_WORKFLOW_ALLOWED:
+            raise Block("guard.gh-admin", "gh workflow %s changes or runs workflows." % clip(sub))
+        elif group == "run" and sub == "delete":
+            raise Block("guard.gh-admin", "gh run delete removes workflow run records.")
+        elif group == "cache" and sub == "delete":
+            raise Block("guard.gh-admin", "gh cache delete removes Actions caches.")
+        elif group in ("secret", "variable") and sub in GH_SECRET_WRITES:
+            raise Block("guard.gh-admin", "gh %s %s changes Actions secrets or variables." % (group, sub))
+        elif group == "ruleset" and sub is not None and sub not in GH_RULESET_ALLOWED:
+            raise Block("guard.gh-admin", "gh ruleset %s is not a read-only ruleset command." % clip(sub))
+        if appended:
+            raise evasion("xargs or find adds arguments to this gh command that the guard cannot see.")
+
+    def gh_create(self, rest, stdin, appended):
+        opts, _ = parse_pflags(rest, PR_CREATE_SPEC)
+        form = sorted({name for name, _ in opts if name in CREATE_FORM})
+        if form:
+            raise Block("guard.gh-create-form",
+                        "gh pr create --%s fills the title or body outside the command, so the guard cannot lint it." % form[0])
+        if appended:
+            raise evasion("xargs or find adds arguments to this gh command that the guard cannot see.")
+        title, body = self.pr_text(opts, stdin)
+        if title is None:
+            raise Block("guard.pr-body-unparseable", "gh pr create has no literal --title.")
+        if body is None:
+            raise Block("guard.pr-body-unparseable", "gh pr create has no body.")
+        self.run_lint(title, body, None)
+
+    def gh_edit(self, rest, stdin, appended):
+        opts, _ = parse_pflags(rest, PR_EDIT_SPEC)
+        if appended:
+            raise evasion("xargs or find adds arguments to this gh command that the guard cannot see.")
+        title, body = self.pr_text(opts, stdin)
+        if title is None and body is None:
+            return
+        only = None
+        if title is None:
+            only = "body"
+        elif body is None:
+            only = "title"
+        self.run_lint(title, body, only)
+
+    def pr_text(self, opts, stdin):
+        titles = [v for name, v in opts if name == "title"]
+        bodies = [v for name, v in opts if name == "body"]
+        files = [v for name, v in opts if name == "body-file"]
+        title = titles[-1] if titles else None
+        if title is not None and ("$" in title or "`" in title):
+            raise Block("guard.pr-body-unparseable",
+                        "The --title value has $ or a backtick outside single quotes, so the shell can change it.")
+        if bodies and files:
+            raise Block("guard.pr-body-unparseable", "The command gives both --body and --body-file.")
+        body = None
+        if bodies:
+            body = bodies[-1]
+            if body is None:
+                raise Block("guard.pr-body-unparseable", "--body has no value.")
+            if "$" in body or "`" in body:
+                raise Block("guard.pr-body-unparseable",
+                            "The --body value has $ or a backtick outside single quotes, so the shell can change it.")
+            body = lit(body)
+        elif files:
+            value = files[-1]
+            if value != "-":
+                raise Block("guard.pr-body-unparseable", "The body comes from a file the guard cannot read.")
+            kind = stdin[0] if stdin else None
+            if kind == "heredoc":
+                h = self.heredocs[stdin[1]] if stdin[1] < len(self.heredocs) else None
+                if h is None or not h.terminated:
+                    raise Block("guard.pr-body-unparseable", "The body heredoc has no end line.")
+                if not h.quoted and re.search(r"[$`\\]", h.body):
+                    raise Block("guard.pr-body-unparseable",
+                                "The body is an unquoted heredoc with $, a backtick or a backslash, so the shell may change it.")
+                body = h.body
+            elif kind == "herestring":
+                word = stdin[1] or ""
+                if "$" in word or "`" in word:
+                    raise Block("guard.pr-body-unparseable", "The body herestring has $ or a backtick outside single quotes.")
+                body = lit(word) + "\n"
+            else:
+                raise Block("guard.pr-body-unparseable", "The body comes from a pipe, a file or nothing, which the guard cannot read.")
+        if title is None and titles:
+            raise Block("guard.pr-body-unparseable", "--title has no value.")
+        return (None if title is None else lit(title)), body
+
+    def run_lint(self, title, body, only):
+        path = self.lint_path
+        home = Path(os.path.expanduser("~"))
+        hermes_home = Path(os.environ.get("HERMES_HOME") or str(home / ".hermes"))
+        for skills in (home / ".hermes" / "skills", hermes_home / "skills"):
+            try:
+                path.relative_to(skills)
+            except ValueError:
+                continue
+            raise Block("guard.internal", "pr-lint could not run: the guard refuses to run pr-lint.sh from the skills tree.")
+        argv = [str(path), "--agent", "--format", "json"]
+        if only:
+            argv += ["--only", only]
+        if title is not None:
+            argv.append("--title=" + title)
+        if body is not None:
+            argv += ["--body-file", "-"]
+        try:
+            proc = subprocess.run(argv, input=(body or "").encode("utf-8", "replace"),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env=dict(LINT_ENV), cwd="/", timeout=LINT_TIMEOUT, shell=False)
+        except subprocess.TimeoutExpired:
+            raise Block("guard.internal", "pr-lint could not run: it timed out after %d s." % LINT_TIMEOUT)
+        except OSError as exc:
+            raise Block("guard.internal", "pr-lint could not run: %s." % type(exc).__name__)
+        except ValueError:
+            raise Block("guard.internal", "pr-lint could not run: the title contains a NUL character.")
+        if proc.returncode == 0:
+            return
+        if proc.returncode != 1:
+            raise Block("guard.internal", "pr-lint could not run: it exited %d." % proc.returncode)
+        try:
+            report = json.loads(proc.stdout.decode("utf-8", "replace"))
+            findings = report["findings"]
+        except (ValueError, KeyError, TypeError):
+            raise Block("guard.internal", "pr-lint could not run: its output was not valid JSON.")
+        errors = []
+        warns = []
+        for f in findings if isinstance(findings, list) else []:
+            if not isinstance(f, dict) or f.get("skipped"):
+                continue
+            line = "- %s: %s" % (clip(f.get("rule", "?"), 60), clip(f.get("message", ""), 300))
+            if f.get("severity") == "error":
+                errors.append(line)
+            elif f.get("severity") == "warn":
+                warns.append(line)
+        detail = "\n".join(errors)
+        if warns:
+            detail += "\nAdvice:\n" + "\n".join(warns[:3])
+        raise Block("guard.pr-lint", "pr-lint (agent mode) found errors in the PR title or body.", detail)
+
+    def gh_api(self, args):
+        method = None
+        fields = []
+        has_input = False
+        endpoint = None
+        i = 0
+        n = len(args)
+        while i < n:
+            a = args[i]
+            nxt = args[i + 1] if i + 1 < n else ""
+            if a == "--":
+                if endpoint is None and i + 1 < n:
+                    endpoint = args[i + 1]
+                break
+            if a in ("-X", "--method"):
+                method = nxt
+                i += 2
+                continue
+            if a.startswith("--method="):
+                method = a.split("=", 1)[1]
+                i += 1
+                continue
+            if a.startswith("-X") and len(a) > 2:
+                method = a[2:].lstrip("=")
+                i += 1
+                continue
+            if a in ("-f", "-F", "--field", "--raw-field"):
+                fields.append(nxt)
+                i += 2
+                continue
+            if a.startswith("--field=") or a.startswith("--raw-field="):
+                fields.append(a.split("=", 1)[1])
+                i += 1
+                continue
+            if (a.startswith("-f") or a.startswith("-F")) and len(a) > 2:
+                fields.append(a[2:])
+                i += 1
+                continue
+            if a == "--input":
+                has_input = True
+                i += 2
+                continue
+            if a.startswith("--input="):
+                has_input = True
+                i += 1
+                continue
+            if a in GH_API_VALUE:
+                i += 2
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+            if endpoint is None:
+                endpoint = a
+            i += 1
+        ep = (endpoint or "").lstrip("/")
+        m = (method or "").strip().upper()
+        if ("$" in ep or "`" in ep) and (fields or has_input or (method is not None and m != "GET")):
+            raise Block("guard.gh-api-write", "The gh api endpoint is built by the shell, so the guard cannot see where the request goes.")
+        if ep == "graphql":
+            if method is not None and m not in ("GET", "POST"):
+                raise Block("guard.gh-api-write", "gh api graphql with -X %s is not a plain query." % clip(m, 10))
+            if has_input:
+                raise Block("guard.gh-api-write", "gh api graphql --input reads the query from a file the guard cannot see.")
+            for v in fields:
+                value = v.split("=", 1)[1] if "=" in v else v
+                if "$" in v or "`" in v:
+                    raise Block("guard.gh-api-write",
+                                "gh api graphql has a field built by the shell ($ or a backtick outside single quotes), "
+                                "so the guard cannot see whether it sends a mutation.")
+                if re.search(r"\bmutation\b", lit(v), re.I) or value.startswith("@"):
+                    raise Block("guard.gh-api-write", "gh api graphql sends a mutation, or a query from a file.")
+            return
+        if method is not None and m != "GET":
+            raise Block("guard.gh-api-write", "gh api with method %s changes data on GitHub." % clip(m, 10))
+        if method is None and (fields or has_input):
+            raise Block("guard.gh-api-write", "gh api with -f, -F, --field, --raw-field or --input sends a POST request.")
+
+    # -- curl, wget, HTTPie ------------------------------------------------
+    @staticmethod
+    def http_write(base, args):
+        """Block a write request to GitHub, or one whose URL or options the guard cannot see."""
+        curl = base == "curl"
+        get_mode = curl and any(a in ("-G", "--get") for a in args)
+        write = False
+        hidden = False
+        urls = []
+        i = 0
+        n = len(args)
+        while i < n:
+            a = args[i]
+            nxt = args[i + 1] if i + 1 < n else ""
+            if a == "--":
+                urls.extend(args[i + 1:])
+                break
+            if a.startswith("--"):
+                name, eq, value = a.partition("=")
+                takes = name in (CURL_LONG_VALUE if curl else WGET_LONG_VALUE)
+                if takes and not eq:
+                    value = nxt
+                if name in ("--request", "--method") and (curl or name == "--method"):
+                    if value.strip().upper() != "GET":
+                        write = True
+                elif name.startswith("--data") or name in ("--json", "--form", "--form-string", "--upload-file",
+                                                          "--post-data", "--post-file", "--body-data", "--body-file"):
+                    if not (get_mode and name.startswith("--data")):
+                        write = True
+                elif name in ("--config",) or (not curl and name == "--execute"):
+                    hidden = True
+                elif name == "--url":
+                    urls.append(value)
+                i += 2 if (takes and not eq) else 1
+                continue
+            if a.startswith("-") and len(a) > 1:
+                cluster = a[1:]
+                consumed = False
+                for idx, ch in enumerate(cluster):
+                    tail = cluster[idx + 1:]
+                    if curl:
+                        if ch == "X":
+                            if (tail or nxt).strip().upper() != "GET":
+                                write = True
+                        elif ch == "d" and not get_mode:
+                            write = True
+                        elif ch in "FT":
+                            write = True
+                        elif ch == "K":
+                            hidden = True
+                        if ch in CURL_VALUE_SHORT:
+                            consumed = not tail
+                            break
+                    else:
+                        if ch == "e":
+                            hidden = True
+                        if ch in WGET_VALUE_SHORT:
+                            consumed = not tail
+                            break
+                i += 2 if consumed else 1
+                continue
+            urls.append(a)
+            i += 1
+        github = any(GITHUB_HOST_RE.search(lit(u).lower()) for u in urls)
+        unseen = any("$" in u or "`" in u for u in urls) or not urls
+        if hidden and (github or unseen or write):
+            raise Block("guard.http-write", "%s reads options from a config file or command the guard cannot see." % base)
+        if write and (github or unseen):
+            raise Block("guard.http-write",
+                        "%s sends a write request to GitHub, or to a URL the guard cannot see." % base)
+
+    @staticmethod
+    def httpie(base, args, stdin):
+        """HTTPie and xh: METHOD URL ITEMS. Data items, a non-GET method or piped stdin mean a write."""
+        write = False
+        positionals = []
+        i = 0
+        n = len(args)
+        ignore_stdin = False
+        while i < n:
+            a = args[i]
+            if a == "--":
+                positionals.extend(args[i + 1:])
+                break
+            if a.startswith("-") and len(a) > 1:
+                name = a.split("=", 1)[0]
+                if name in ("--form", "-f", "--multipart", "--raw"):
+                    write = True
+                if name in ("--ignore-stdin", "-I"):
+                    ignore_stdin = True
+                if name in ("--auth", "-a", "--session", "--session-read-only", "--output", "-o", "--raw",
+                            "--auth-type", "-A", "--proxy", "--cert", "--cert-key", "--verify", "--timeout",
+                            "--print", "-p", "--pretty", "--style", "-s", "--format-options", "--max-redirects",
+                            "--boundary", "--default-scheme", "--http-version", "--ssl", "--ciphers") and "=" not in a:
+                    i += 2
+                    continue
+                i += 1
+                continue
+            positionals.append(a)
+            i += 1
+        method = None
+        if positionals and re.fullmatch(r"[A-Za-z]+", positionals[0]) and len(positionals) > 1:
+            method = positionals.pop(0).upper()
+        url = positionals[0] if positionals else ""
+        items = positionals[1:]
+        if method is not None and method not in ("GET", "HEAD", "OPTIONS"):
+            write = True
+        for item in items:
+            if "==" in item:
+                continue
+            if re.search(r"(:=|=|@)", item):
+                write = True
+        if stdin and stdin[0] in ("pipe", "heredoc", "herestring", "file") and not ignore_stdin:
+            write = True
+        github = bool(GITHUB_HOST_RE.search(lit(url).lower())) or "github.com" in lit(url).lower()
+        unseen = not url or "$" in url or "`" in url
+        if write and (github or unseen):
+            raise Block("guard.http-write", "%s sends a write request to GitHub, or to a URL the guard cannot see." % base)
+
+    # -- step 8: git -------------------------------------------------------
+    def analyze_git(self, args, assigns, depth, appended):
+        if any(name.startswith("GIT_CONFIG") for name in assigns):
+            raise Block("guard.git-alias", "GIT_CONFIG_* variables can add git aliases or a hooks path.")
+        i = 0
+        n = len(args)
+        while i < n:
+            a = args[i]
+            if a in GIT_GLOBAL_VALUE:
+                value = args[i + 1] if i + 1 < n else ""
+                if a == "-c":
+                    key, eq, val = value.partition("=")
+                    self.git_key(key, val if eq else None, depth, "git -c")
+                elif a == "--config-env":
+                    self.git_key(value.split("=", 1)[0], "$ENV", depth, "git --config-env")
+                i += 2
+                continue
+            if a.startswith("--config-env="):
+                self.git_key(a.split("=", 1)[1].split("=", 1)[0], "$ENV", depth, "git --config-env")
+                i += 1
+                continue
+            if a.startswith("-c") and len(a) > 2:
+                key, eq, val = a[2:].partition("=")
+                self.git_key(key, val if eq else None, depth, "git -c")
+                i += 1
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+            break
+        if i >= n:
+            return
+        sub = args[i]
+        rest = args[i + 1:]
+        if sub not in GIT_KNOWN:
+            raise Block("guard.git-alias", "\"git %s\" is not a known git sub-command, so it is likely an alias." % clip(sub))
+        if any(lit(a).lower().startswith("ext::") or "=ext::" in lit(a).lower() for a in rest):
+            raise evasion("An ext:: remote runs a command that the guard cannot check.")
+        if sub in ("remote-ext", "remote-fd"):
+            raise evasion("git %s runs a command or reads a remote that the guard cannot check." % sub)
+        if sub == "http-push":
+            raise Block("guard.push-implicit", "git http-push writes remote refs outside the push checks.")
+        self.git_cmd_flags(sub, rest, depth)
+        if sub == "config":
+            self.git_config(rest, depth)
+        elif sub in ("push", "send-pack"):
+            self.git_push(rest, sub)
+        elif sub == "submodule" and "foreach" in rest:
+            cmd = [a for a in rest[rest.index("foreach") + 1:] if not a.startswith("-")]
+            if cmd:
+                self.analyze_text(" ".join(cmd), depth + 1)
+        elif sub == "rebase":
+            for idx, a in enumerate(rest):
+                if a in ("-x", "--exec") and idx + 1 < len(rest):
+                    self.analyze_text(rest[idx + 1], depth + 1)
+                elif a.startswith("--exec="):
+                    self.analyze_text(a.split("=", 1)[1], depth + 1)
+        elif sub == "bisect" and rest[:1] == ["run"]:
+            self.analyze_simple(rest[1:], None, depth)
+        elif sub == "grep":
+            for a in rest:
+                if a.startswith("--open-files-in-pager=") or a.startswith("--open-files-in-p"):
+                    value = a.split("=", 1)[1] if "=" in a else ""
+                    if value:
+                        self.analyze_text(value, depth + 1)
+                elif a.startswith("-O") and len(a) > 2:
+                    self.analyze_text(a[2:], depth + 1)
+        if appended and sub in ("push", "send-pack", "config"):
+            raise evasion("xargs or find adds arguments to this git command that the guard cannot see.")
+
+    def git_cmd_flags(self, sub, rest, depth):
+        """Check the value of sub-command options that git runs as a command."""
+        spec = GIT_CMD_FLAGS.get(sub)
+        if not spec:
+            return
+        longs, shorts = spec
+        i = 0
+        n = len(rest)
+        while i < n:
+            a = rest[i]
+            nxt = rest[i + 1] if i + 1 < n else ""
+            if a == "--":
+                break
+            if a.startswith("--"):
+                name, eq, value = a.partition("=")
+                full = next((opt for opt in longs if opt == name), None)
+                if full is None and len(name) >= 4:
+                    hits = [opt for opt in longs if opt.startswith(name)]
+                    full = hits[0] if len(hits) == 1 else None
+                if full is not None:
+                    self.analyze_text(value if eq else nxt, depth + 1)
+                    i += 1 if eq else 2
+                    continue
+                i += 1
+                continue
+            if a.startswith("-") and len(a) > 1 and shorts:
+                cluster = a[1:]
+                hit = next((idx for idx, ch in enumerate(cluster) if ch in shorts), None)
+                if hit is not None:
+                    tail = cluster[hit + 1:]
+                    self.analyze_text(tail if tail else nxt, depth + 1)
+                    i += 1 if tail else 2
+                    continue
+            i += 1
+
+    def git_key(self, key, value, depth, where):
+        """Check one config key and value from git -c, --config-env or git config."""
+        if "$" in key or "`" in key:
+            raise Block("guard.git-alias", "%s sets a config key built by the shell, so the guard cannot check it." % where)
+        kind = _git_key_kind(key)
+        if kind == "block":
+            raise Block("guard.git-alias", "%s sets %s." % (where, clip(key)))
+        if kind == "cmd" and value is not None:
+            if value == "$ENV":
+                raise Block("guard.git-alias", "%s sets %s, which runs a command, from a variable the guard cannot see."
+                            % (where, clip(key)))
+            v = lit(value).strip()
+            k = key.strip().lower()
+            if k.startswith("credential.") or k.startswith("submodule."):
+                if v.startswith("!"):
+                    v = v[1:]
+                elif "/" not in v.split(" ", 1)[0]:
+                    return
+            if v:
+                self.analyze_text(v, depth + 1)
+
+    def git_config(self, rest, depth):
+        positionals = []
+        i = 0
+        n = len(rest)
+        while i < n:
+            a = rest[i]
+            if a.startswith("--get") or a in ("--list", "-l"):
+                return
+            if a in ("-e", "--edit"):
+                raise Block("guard.git-alias", "git config --edit can change alias or hook settings out of sight.")
+            if a in ("-f", "--file", "--blob", "--type", "--default", "--comment", "--value"):
+                i += 2
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+            positionals.append(a)
+            i += 1
+        if positionals and positionals[0] in ("get", "list"):
+            return
+        if positionals and positionals[0] == "edit":
+            raise Block("guard.git-alias", "git config edit can change alias or hook settings out of sight.")
+        for p in positionals:
+            low = p.lower()
+            if _git_key_kind(p) == "block" or low in ("alias", "include") or low.startswith("includeif"):
+                raise Block("guard.git-alias", "git config writes %s." % clip(p))
+        if positionals and positionals[0] in ("set", "unset", "rename-section", "remove-section"):
+            positionals = positionals[1:]
+        if positionals and ("$" in positionals[0] or "`" in positionals[0]):
+            raise Block("guard.git-alias", "git config writes a key built by the shell, so the guard cannot check it.")
+        if len(positionals) >= 2 and _git_key_kind(positionals[0]) == "cmd":
+            self.git_key(positionals[0], positionals[1], depth, "git config")
+
+    @staticmethod
+    def git_push(rest, sub="push"):
+        flags = set()
+        positionals = []
+        i = 0
+        n = len(rest)
+        end = False
+        while i < n:
+            a = rest[i]
+            if not end and a == "--":
+                end = True
+                i += 1
+                continue
+            if not end and a.startswith("-") and a != "-":
+                if a in GIT_PUSH_VALUE:
+                    i += 2
+                    continue
+                if a.startswith("--"):
+                    name = a.split("=", 1)[0]
+                    if name not in ("--repo", "--push-option", "--receive-pack", "--exec"):
+                        flags.add(_push_long(name))
+                    i += 1
+                    continue
+                cluster = a[1:]
+                for idx, ch in enumerate(cluster):
+                    if ch == "o":
+                        if idx == len(cluster) - 1:
+                            i += 1
+                        break
+                    flags.add("-" + ch)
+                i += 1
+                continue
+            positionals.append(a)
+            i += 1
+        remote = positionals[0] if positionals else None
+        refspecs = positionals[1:]
+        dests = []
+        for r in refspecs:
+            spec = r[1:] if r.startswith("+") else r
+            if ":" in spec:
+                src, dst = spec.rsplit(":", 1)
+                if dst == "":
+                    dst = src
+            else:
+                src, dst = spec, spec
+            for prefix in ("refs/heads/", "heads/"):
+                if dst.startswith(prefix):
+                    dst = dst[len(prefix):]
+                    break
+            dests.append((r, src, dst))
+        if "--no-verify" in flags:
+            raise Block("guard.push-no-verify", "git push --no-verify skips the pre-push hooks.")
+        if any("$" in p or "`" in p for p in positionals):
+            raise Block("guard.push-implicit",
+                        "The remote or a refspec comes from a variable or a substitution, so the destination is not literal.")
+        if sub == "send-pack" and any(len(f) >= 4 and "--stdin".startswith(f) for f in flags):
+            raise Block("guard.push-implicit", "git send-pack --stdin reads the refs from stdin, which the guard cannot see.")
+        for _, _, dst in dests:
+            if dst in PROTECTED:
+                raise Block("guard.push-protected", "This push writes to the protected branch %s." % dst)
+        if flags & {"--force", "-f", "--mirror"} or any(r.startswith("+") for r in refspecs):
+            raise Block("guard.push-force", "This push can rewrite remote history (--force, -f, --mirror or a + refspec).")
+        if flags & {"--delete", "-d", "--prune"} or any(src == "" and ":" in r for r, src, _ in dests):
+            raise Block("guard.push-delete", "This push deletes remote branches (--delete, -d, --prune or a :branch refspec).")
+        implicit = (remote is None or not refspecs or flags & {"--all", "--branches", "--tags"}
+                    or any(dst in ("HEAD", "@") for _, _, dst in dests)
+                    or any(GLOB_RE.search(r) for r in positionals))
+        if implicit:
+            raise Block("guard.push-implicit",
+                        "This push does not name the remote and an explicit branch, or it pushes many refs at once.")
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+def _truthy(value):
+    if value is None:
+        return True
+    return str(value).strip().lower() not in ("false", "0", "f", "no", "off")
+
+
+def _git_key_kind(key):
+    """Return "block", "cmd" or None for a git config key."""
+    k = lit(key).strip().lower()
+    if any(fnmatch.fnmatchcase(k, pat) for pat in GIT_KEYS_BLOCK):
+        return "block"
+    if any(fnmatch.fnmatchcase(k, pat) for pat in GIT_KEYS_CMD):
+        return "cmd"
+    return None
+
+
+def _push_long(name):
+    if len(name) >= 4:
+        for opt in GIT_PUSH_DANGER:
+            if opt == name:
+                return opt
+        exact_other = name in ("--force-with-lease", "--force-if-includes", "--no-force-with-lease",
+                               "--no-force-if-includes", "--no-verify", "--verify")
+        if not exact_other:
+            for opt in GIT_PUSH_DANGER:
+                if opt.startswith(name):
+                    return opt
+    return name
+
+
+def _first_positional(args, short_value, long_value=()):
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            return i
+        if a.startswith("--"):
+            i += 2 if (a in long_value) else 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            cluster = a[1:]
+            for idx, ch in enumerate(cluster):
+                if ch in short_value:
+                    if idx == len(cluster) - 1:
+                        i += 1
+                    break
+            i += 1
+            continue
+        return i
+    return n
+
+
+def _skip_opts(args, short_value, long_value=()):
+    """Skip leading options. short_value lists short flags that take a value."""
+    i = _first_positional(args, short_value, long_value)
+    if i < len(args) and args[i] == "--":
+        i += 1
+    return args[i:]
+
+
+def parse_pflags(args, spec):
+    """Parse gh (pflag) style flags. Return ([(long name, value)], positionals)."""
+    short = spec["short"]
+    long_value = spec["long_value"]
+    opts = []
+    positionals = []
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            positionals.extend(args[i + 1:])
+            break
+        if a.startswith("--") and len(a) > 2:
+            if "=" in a:
+                name, value = a[2:].split("=", 1)
+                opts.append((name, value))
+                i += 1
+                continue
+            name = a[2:]
+            if name in long_value:
+                opts.append((name, args[i + 1] if i + 1 < n else None))
+                i += 2
+                continue
+            opts.append((name, None))
+            i += 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            cluster = a[1:]
+            i += 1
+            for idx, ch in enumerate(cluster):
+                name, takes = short.get(ch, (ch, False))
+                if takes:
+                    tail = cluster[idx + 1:]
+                    if tail.startswith("="):
+                        tail = tail[1:]
+                    if tail:
+                        opts.append((name, tail))
+                    else:
+                        opts.append((name, args[i] if i < n else None))
+                        i += 1
+                    break
+                opts.append((name, None))
+            continue
+        positionals.append(a)
+        i += 1
+    return opts, positionals
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def block_message(block):
+    msg = "hermes-pr-guard blocked this command [%s]: %s %s" % (block.rule, block.reason, ADVICE.get(block.rule, ""))
+    if block.detail:
+        msg += "\n" + block.detail
+    if len(msg) > MAX_MESSAGE:
+        msg = msg[:MAX_MESSAGE - 3] + "..."
+    return msg
+
+
+def log_block(session_id, tool, rule, text):
+    try:
+        home = os.environ.get("HERMES_HOME") or os.path.join(os.path.expanduser("~"), ".hermes")
+        logdir = os.path.join(home, "logs")
+        os.makedirs(logdir, mode=0o700, exist_ok=True)
+        data = text if isinstance(text, bytes) else str(text).encode("utf-8", "replace")
+        record = {
+            "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "session_id": clip(session_id if session_id is not None else "", 200),
+            "tool": clip(tool if tool is not None else "", 100),
+            "rule": rule,
+            "cmd_sha256": hashlib.sha256(data).hexdigest(),
+        }
+        fd = os.open(os.path.join(logdir, "hermes-pr-guard.log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(record) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def decide(raw):
+    """Return (block or None, session_id, tool, text) for the raw stdin bytes."""
+    if len(raw) > MAX_STDIN:
+        return Block("guard.too-large", "The hook payload is larger than 1 MiB."), None, None, raw
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return Block("guard.internal", "The hook payload is not valid JSON."), None, None, raw
+    if not isinstance(payload, dict):
+        return Block("guard.internal", "The hook payload is not a JSON object."), None, None, raw
+    tool = payload.get("tool_name")
+    session_id = payload.get("session_id")
+    ti = payload.get("tool_input") or {}
+    if not isinstance(ti, dict):
+        return None, session_id, tool, ""
+    text = None
+    if tool == "terminal":
+        text = ti.get("command")
+    elif tool == "process_manage":
+        if ti.get("action") in ("write", "submit"):
+            text = ti.get("data")
+    elif tool == "execute_code":
+        code = ti.get("code")
+        if isinstance(code, str) and code:
+            if len(code) > MAX_TEXT:
+                return Block("guard.too-large", "The code is longer than %d characters." % MAX_TEXT), session_id, tool, code
+            if SPAWN_RE.search(code) and TARGET_RE.search(code):
+                return Block("guard.code-shell", "This code starts a process that runs gh, git or a GitHub API call."), session_id, tool, code
+        return None, session_id, tool, code or ""
+    if not isinstance(text, str) or not text:
+        return None, session_id, tool, ""
+    if len(text) > MAX_TEXT:
+        return Block("guard.too-large", "The command is longer than %d characters." % MAX_TEXT), session_id, tool, text
+    if tool == "process_manage" and SPAWN_RE.search(text) and TARGET_RE.search(text):
+        # The input may go to an interpreter, not a shell.
+        return Block("guard.code-shell", "This input starts a process that runs gh, git or a GitHub API call."), session_id, tool, text
+    if (S_DOLLAR in text or S_TICK in text) and GH_GIT_WORD_RE.search(text):
+        return Block("guard.unparseable", "The command holds private-use characters that the guard uses as markers."), session_id, tool, text
+    interactive = tool == "terminal" and bool(ti.get("background") or ti.get("pty"))
+    guard = Guard(Path(__file__).resolve().parent / "pr-lint.sh", interactive)
+    try:
+        guard.analyze_text(text, 0)
+    except Block as b:
+        return b, session_id, tool, text
+    return None, session_id, tool, text
+
+
+def main():
+    session_id = tool = None
+    text = b""
+    try:
+        raw = sys.stdin.buffer.read(MAX_STDIN + 1)
+        text = raw
+        block, session_id, tool, text = decide(raw)
+    except BaseException as exc:  # noqa: BLE001 - any failure must block
+        block = Block("guard.internal", "The guard failed with %s." % type(exc).__name__)
+        if isinstance(exc, (SystemExit, KeyboardInterrupt)):
+            sys.stdout.write(json.dumps({"action": "block", "message": block_message(block)}) + "\n")
+            sys.stdout.flush()
+            log_block(session_id, tool, block.rule, text)
+            raise
+    if block is None:
+        sys.stdout.write("{}\n")
+    else:
+        sys.stdout.write(json.dumps({"action": "block", "message": block_message(block)}) + "\n")
+        log_block(session_id, tool, block.rule, text)
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    main()
