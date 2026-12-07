@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# hermes-op-token-push: load the Hermes 1Password service account token into
+# RAM on the dev VM.
+#
+#   hermes-op-token-push [ssh-host]     ssh-host defaults to hermes-dev-vm
+#
+# The token streams from 1Password over SSH into /run/user/<uid>/op-sa-token
+# on the VM. That directory is tmpfs, so the token never touches a disk, and
+# it never appears in a terminal or in Hermes. The VM's /usr/local/bin/op
+# wrapper (kontainer it/dev-vm/startup.sh) reads it. A VM reboot clears it:
+# run this again afterwards.
+#
+# The service account can read only the "hermes" vault (BAC-79).
+set -euo pipefail
+
+host=${1:-hermes-dev-vm}
+
+# IDs, not names, so a renamed item or vault cannot redirect the read.
+account=backmansecurityab.1password.eu
+ref=op://l63ae3rsdtdzpxbuz7onsjhwpi/jdbja7csoc5ffawmndx3n7qr44/ygmj525mr2ezzwtsny55ctktfa
+
+# The remote side writes to a temp file and renames it, so a failed read
+# never replaces a working token with an empty one.
+# shellcheck disable=SC2016 # expanded on the VM, not here
+remote='set -eu
+d=/run/user/$(id -u)
+[ -d "$d" ] || { echo "no runtime dir $d (is linger on?)" >&2; exit 1; }
+umask 077
+t=$(mktemp "$d/.op-sa-token.XXXXXX")
+cat > "$t"
+[ -s "$t" ] || { rm -f "$t"; echo "empty token, nothing written" >&2; exit 1; }
+mv -f "$t" "$d/op-sa-token"'
+
+# shellcheck disable=SC2029 # $remote is meant to expand here, then run on the VM
+op read --account "$account" --no-newline "$ref" | ssh "$host" "$remote"
+
+# Show who op runs as now: expect "Type: SERVICE_ACCOUNT".
+ssh "$host" 'op user get --me' | grep -E '^(Name|Type):'
