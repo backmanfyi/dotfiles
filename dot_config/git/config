@@ -1,7 +1,7 @@
 [user]
 	name = Lars Backman
 	email = 2622072+backmanfyi@users.noreply.github.com
-	signingkey = key::ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILTvy5M5TUKRu82gZXhS195/GjB6phYJO0bzutx5sxCG
+	signingkey = key::ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQDJh+ptkjACxK3Xdl2/ziLXOJoDMVPCTT+C/0e8iqgQahBspfg652E9SgZczKd5mrcxPAUvoKoVp9Nq8m91O2szP1NA7V4g3oe0QSGihdFrwNcQyhqKjbHUEwqyN0vo/XNAgj9EsvpNOH5z7UPCrVCzP4poweAoqA0++jMj/hmJzy6O7FmUlZFsXrYl2l87sdva1NCc1JKOpcT7f+RyKSLSMUWD8bh4bzuuv8qMpdpSSl+ov9OL5X3HCO2KFDLcUkm7hyRkaHwVPRauFNZjlmLSAJqUQufZG6AV+gvUnfN9IYTMQUgq4+U3sUYllEJBAGxy64UGnN1rIp1JKRuld9tUQ0XFv1S8oaVo34feLyjUr2BzFGpKboEwUoPGQ7q9K2uIN9qGWCtXwMIQRDVUy79VN1Aghr6ilIyuXr6PESwW/X5CyYXGv7gSMASp9KhCxrwGSwZIduNbu9Yz2N0XbO8amJ9RZeP9FegboCk+uPh1Zvpy6rFdvb+gCLU41vKneyXUKNXkLOXpyOSSotLdkGW9UdxG8w+dcEpin7uSNCWZ7UWbT/YBWPp6HbRJIETCNi0dvyQMgg6GlMNeEu1yFZQJw77z/Sy2k6tpiZ25gX4XdAvDT5FSbPg69MPbxeGSF8BBgINGqJW2h7CWZ6SCjBBRbgT9LsbmaAlSLkRg/EGXMw==
 
 [include]
     path = ~/.config/git/themes.ini
@@ -20,8 +20,8 @@
     features = mirthful-willow
     side-by-side = true
 # SSH commit signing via 1Password
-# After setup, run: git config --global user.signingKey "key::$(op read 'op://Private/SSH Key/public key')"
-# Or set user.signingKey manually in the format: key::ssh-ed25519 AAAA...
+# Key: the "1Password - Signing Key" item, registered on GitHub as a signing key.
+# allowed_signers holds the same key for local verification.
 [gpg]
     format = ssh
 
