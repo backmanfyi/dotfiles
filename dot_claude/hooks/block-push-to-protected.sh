@@ -15,7 +15,11 @@
 #     and the CURRENT branch is main/master.
 # Allows every feature-branch push.
 
-CMD=$(jq -r '.tool_input.command // ""' 2>/dev/null || echo "")
+# Fail closed: if the hook input cannot be parsed, deny rather than allow.
+if ! CMD=$(jq -r '.tool_input.command // ""' 2>/dev/null); then
+  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Blocked: push guard could not parse the hook input (is jq installed?)."}}'
+  exit 0
+fi
 [ -z "$CMD" ] && exit 0
 
 deny() {
