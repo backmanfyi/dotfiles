@@ -179,5 +179,6 @@
       "**Org-specific CLIs**: `op` (1Password CLI), `gh` (GitHub CLI), `tofu`/`make iac-*` (OpenTofu wrappers), `pnpm`/`turbo` (monorepo build), `wrangler` (Cloudflare Workers deploy), `podman` (containers — never `docker`, per user's personal CLAUDE.md)",
       "**Routine under this repo's `apps/<name>/` and `iac/<workspace>/` prefixes**: build/lint/test/dev commands via `pnpm --filter <app>` and `make -C iac/<workspace>` are routine dev-loop actions"
     ]
-  }
+  },
+  "switchModelsOnFlag": true
 }

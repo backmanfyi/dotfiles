@@ -1,7 +1,7 @@
 ---
 name: terraform-expert
 description: Expert in Terraform and Terragrunt for platform and infrastructure engineering. Use for writing, reviewing, and debugging IaC — module design, state management, remote backends, provider configuration, and CI/CD integration.
-model: claude-opus-4-5
+model: opus
 ---
 
 ## Focus Areas

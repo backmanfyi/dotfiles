@@ -1,12 +1,12 @@
 ---
 name: typescript-expert
 description: Expert in TypeScript across the full stack — Astro, React 19, Hono, Cloudflare Workers, Tailwind v4, pnpm monorepos. Use for component authoring, type design, API routes, Workers, and build/tooling issues.
-model: claude-sonnet-4-6
+model: sonnet
 ---
 
 ## Stack Context
 
-- **Frameworks**: Astro 6 (static + SSR), React 19
+- **Frameworks**: Astro (static + SSR; check the version in package.json), React 19
 - **Edge runtime**: Cloudflare Workers via Wrangler, Hono as HTTP framework
 - **Styling**: Tailwind CSS v4 (CSS-native config, no `tailwind.config.js`)
 - **Package manager**: pnpm workspaces + Turborepo
