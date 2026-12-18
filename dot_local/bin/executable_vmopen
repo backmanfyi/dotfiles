@@ -1,0 +1,53 @@
+#!/bin/sh
+# vmopen: show a file or folder from the Hermes dev VM on this Mac.
+#
+#   vmopen <path>          copy it from hermes-dev-vm and open it
+#   vmopen --no-open <p>   copy only; print the local path
+#   vmopen --clean         eject the RAM disk and drop every copy
+#
+# <path> is relative to /home/agent on the VM (an absolute /home/agent/...
+# path also works). The content comes from an untrusted agent, so it lands
+# on a RAM disk mounted noexec,nosuid,nodev and gets the quarantine flag.
+# Absolute tool paths: the Hermes gateway calls this without a login PATH.
+set -eu
+
+VOL=/Volumes/vmopen
+HOST=hermes-dev-vm
+REMOTE_HOME=/home/agent
+
+die() { printf 'vmopen: %s\n' "$1" >&2; exit "${2:-1}"; }
+
+if [ "${1:-}" = "--clean" ]; then
+  [ -d "$VOL" ] && /usr/sbin/diskutil eject "$VOL" >/dev/null && echo "vmopen RAM disk ejected"
+  exit 0
+fi
+
+open_it=1
+if [ "${1:-}" = "--no-open" ]; then open_it=0; shift; fi
+[ $# -eq 1 ] || die "usage: vmopen [--no-open] <path on $HOST> | --clean" 2
+
+rel=$1
+case $rel in "$REMOTE_HOME"/*) rel=${rel#"$REMOTE_HOME"/} ;; esac
+rel=${rel%/}
+
+# Strict allowlist: no options, absolute paths, traversal, globs or quoting.
+printf '%s' "$rel" | /usr/bin/grep -Eq '^[A-Za-z0-9._@+ /-]+$' || die "unsupported characters in path: $1"
+case $rel in
+  -* | /* | .. | ../* | */.. | */../* | '') die "path must stay under $REMOTE_HOME: $1" ;;
+esac
+
+if [ ! -d "$VOL" ]; then
+  dev=$(/usr/sbin/diskutil image attach --noMount ram://524288 | /usr/bin/grep -oE '/dev/disk[0-9]+' | /usr/bin/head -n 1)  # 256 MiB
+  [ -n "$dev" ] || die "could not create the RAM disk"
+  /usr/sbin/diskutil erasevolume APFS vmopen "$dev" >/dev/null || { /usr/sbin/diskutil eject "$dev" >/dev/null; die "could not format the RAM disk"; }
+  # noowners: without it the remount re-enables ownership and the root is root-owned.
+  /sbin/mount -u -o noexec,nosuid,nodev,noowners "$VOL"
+fi
+
+dest="$VOL/$(/usr/bin/basename "$rel")"
+/bin/rm -rf -- "$dest"
+/usr/bin/scp -q -r -- "$HOST:$REMOTE_HOME/$rel" "$dest" || die "copy from $HOST failed: $rel"
+/usr/bin/xattr -r -w com.apple.quarantine "0081;$(/usr/bin/printf %x "$(/bin/date +%s)");vmopen;" "$dest"
+
+[ "$open_it" -eq 1 ] && /usr/bin/open -- "$dest"
+printf '%s\n' "$dest"

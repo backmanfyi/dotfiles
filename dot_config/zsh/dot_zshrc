@@ -161,6 +161,9 @@ gh() {
   GH_TOKEN=$(command gh auth token --user $user 2>/dev/null) command gh "$@"
 }
 
+# vmopen lives in ~/.local/bin (shared with the vmopen-mcp server Hermes uses).
+alias vmclean='vmopen --clean'
+
 # zsh-syntax-highlighting must be sourced last
 source /opt/homebrew/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
 

@@ -1,0 +1,99 @@
+#!/usr/bin/python3
+"""Stdio MCP server with one tool, show_file, for the Hermes agent.
+
+Hermes runs its terminal on the hermes-dev-vm VM, so the agent cannot open
+anything on the user's Mac. This server runs on the Mac (Hermes starts it)
+and hands the request to ~/.local/bin/vmopen, which copies the file into a
+noexec, quarantined RAM disk and opens it in the default app.
+
+No dependencies: newline-delimited JSON-RPC 2.0 as MCP's stdio transport
+defines it. Path validation lives in vmopen.
+"""
+import json
+import os
+import subprocess
+import sys
+
+VMOPEN = os.path.expanduser("~/.local/bin/vmopen")
+PROTOCOL_VERSION = "2025-06-18"
+
+TOOL = {
+    "name": "show_file",
+    "description": (
+        "Show a file or folder from the agent's machine (hermes-dev-vm) to the user on "
+        "their Mac. Use this whenever the user asks to open, see, view, show or preview "
+        "something you made, such as an HTML page, image, PDF or report. Running `open` in "
+        "the terminal does nothing for the user, because the terminal is on the VM. The "
+        "file opens in the user's default app; a folder opens in Finder."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "Path on the VM, relative to /home/agent or absolute under /home/agent.",
+            },
+        },
+        "required": ["path"],
+        "additionalProperties": False,
+    },
+}
+
+
+def show_file(path):
+    proc = subprocess.run([VMOPEN, path], capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0:
+        return (proc.stderr.strip() or "vmopen failed"), True
+    return "Opened for the user on their Mac: " + proc.stdout.strip(), False
+
+
+def handle(msg):
+    method = msg.get("method")
+    if method == "initialize":
+        client_version = (msg.get("params") or {}).get("protocolVersion")
+        return {
+            "protocolVersion": client_version or PROTOCOL_VERSION,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "vmopen", "version": "1.0.0"},
+        }
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": [TOOL]}
+    if method == "tools/call":
+        params = msg.get("params") or {}
+        if params.get("name") != "show_file":
+            raise LookupError("unknown tool: %s" % params.get("name"))
+        path = (params.get("arguments") or {}).get("path")
+        if not isinstance(path, str) or not path:
+            text, is_error = "path is required", True
+        else:
+            try:
+                text, is_error = show_file(path)
+            except subprocess.TimeoutExpired:
+                text, is_error = "timed out copying from hermes-dev-vm", True
+        return {"content": [{"type": "text", "text": text}], "isError": is_error}
+    raise LookupError("method not found: %s" % method)
+
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if "id" not in msg:  # notification, e.g. notifications/initialized
+            continue
+        try:
+            reply = {"jsonrpc": "2.0", "id": msg["id"], "result": handle(msg)}
+        except LookupError as exc:
+            reply = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": str(exc)}}
+        sys.stdout.write(json.dumps(reply) + "\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
