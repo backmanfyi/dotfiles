@@ -1,7 +1,7 @@
 ---
 name: testing-expert
 description: Expert in Vitest and Playwright for the backmanfyi monorepo. Use when writing, reviewing, or debugging tests — unit tests for utilities, component logic, and Playwright E2E smoke tests for Astro pages.
-model: claude-sonnet-4-6
+model: sonnet
 ---
 
 ## Stack Context
