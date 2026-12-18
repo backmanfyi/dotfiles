@@ -24,7 +24,7 @@ Host hermes-dev-vm
   # Independent of the caller's env: the Hermes gateway runs without the login
   # shell's PATH/HOME, and gcloud then falls back to /usr/bin/python3 (3.9, refused)
   # and loses its credentials. Pin the binary, its Python and its config dir.
-  ProxyCommand /usr/bin/env CLOUDSDK_CONFIG=/Users/larsbackman/.config/gcloud CLOUDSDK_PYTHON=/Users/larsbackman/.config/gcloud/virtenv/bin/python3.14 /opt/homebrew/bin/gcloud compute start-iap-tunnel %h 22 --listen-on-stdin --project=kontainer-devvm --zone=europe-north1-a
+  ProxyCommand /usr/bin/env CLOUDSDK_CONFIG=/Users/larsbackman/.config/gcloud CLOUDSDK_PYTHON=/Users/larsbackman/.config/gcloud/virtenv/bin/python3.14 /opt/homebrew/bin/gcloud compute start-iap-tunnel %h 22 --listen-on-stdin --project=kontainer-devvm --zone=europe-north1-b
   ControlMaster auto
   ControlPath ~/.ssh/cm-%r@%h:%p
   ControlPersist 10m
